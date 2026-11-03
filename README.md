@@ -4,20 +4,22 @@ FastAPI and Telethon store media in a private Telegram channel and serve byte-ra
 
 ## Configuration
 
-The only application environment variables are in `.env.example`:
+Application environment variables are listed in `.env.example`:
 
 - `API_ID`, `API_HASH`: Telegram application credentials from [my.telegram.org](https://my.telegram.org).
 - `BOT_TOKEN`: bot token from BotFather.
-- `ADMIN_ID`: numeric Telegram ID of the administrator.
-- `MONGO_DB_URL`: MongoDB connection URI.
+- `ADMIN_IDS`: comma-separated Telegram IDs allowed to manage MTProto login; the first ID remains the super-admin for the dashboard. Legacy `ADMIN_ID` is accepted.
+- `ENCRYPTION_KEY`: Fernet key used to encrypt the MTProto session in MongoDB.
+- `MONGO_URI`, `DB_NAME`: MongoDB connection URI and database name. Legacy `MONGO_DB_URL` is accepted.
 - `STORAGE_CHANNEL_ID`: integer channel ID; negative IDs are supported.
+- `TOPIC_ARCHIVE_PATH`: optional persistent location for the SQLite topic archive.
 
-Copy `.env.example` to `.env` and fill in all six values. A blank local `.env` is included as a private template. The service fails at startup with the names of missing or malformed settings; it does not supply fake credentials. `.env` and Telethon session files are excluded from Git.
+Copy `.env.example` to `.env` and fill in the required values. Generate `ENCRYPTION_KEY` with `python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"`. Keep `.env` private and never commit or print its values in logs. The service fails at startup with the names of missing or malformed settings; it does not supply fake credentials.
 
 ## First-Time Setup
 
-1. Create a Telegram bot and a private channel. Add both the bot and the Telegram user account used for MTProto as channel administrators. The bot posts incoming uploads; the user session reads and streams stored messages and performs admin file deletion.
-2. Install Python 3.11+ and dependencies, then fill in `.env`:
+1. Create a Telegram bot and a private channel. Add both the bot and the Telegram account used for MTProto as channel administrators. The bot posts incoming uploads; the logged-in user client reads and streams stored messages and performs admin file deletion.
+2. Generate a Fernet key, fill in `.env`, then install Python 3.11+ and dependencies:
 
    ```sh
    python -m venv .venv
@@ -25,15 +27,15 @@ Copy `.env.example` to `.env` and fill in all six values. A blank local `.env` i
    pip install -r requirements.txt
    ```
 
-3. Run `python -m app.auth_setup login` in a secure interactive terminal. On first authorization, Telethon prompts for the phone number, OTP, and (if enabled) 2FA password. It stores the user session in `~/.hr-stream/user.session` with private directory/file permissions. Do not copy it into the repository or expose it to the frontend. Re-running setup reuses an authorized session; normal service restarts do not request an OTP. To log out from a stopped service, run `python -m app.auth_setup logout`.
-4. Start the service with `uvicorn app.main:app --host 0.0.0.0 --port 8000`. Configure a persistent volume for `~/.hr-stream` on hosted deployments or the user session must be authorized again after the volume is lost.
-5. Open the bot and send `/start`, then send files. Commands include `/upload`, `/mystorage`, `/search`, `/delete`, `/stats`, and `/cancel`. The configured admin can use `/login` to get secure terminal instructions and `/logout` to revoke the active MTProto user session. Phone, OTP, and 2FA prompts are never collected in bot chat.
+3. Start the service with `uvicorn app.main:app --host 0.0.0.0 --port 8000`, then message the bot privately and send `/login`. Follow the phone, OTP, and optional 2FA prompts. OTP/password messages are deleted after receipt; the session string is encrypted before it is saved to MongoDB, so service restarts restore it automatically.
+4. Use `/status` to check the session, `/logout` to revoke and delete it, and `/cancel` to abort an in-progress login. Login expires after five minutes. `/resend` requests another OTP if the code expires.
+5. Send `/start`, then use `/upload` and the storage commands. The bot needs administrator access to the private storage channel.
 
 The bot needs permission to post in the private storage channel, and the user account needs permission to read and delete stored messages. Uploads reuse Telegram's existing media reference to copy the file from the incoming message into the storage channel server-side; the server does not download and upload a second copy. The application accepts media up to 2 GiB when Telegram permits it. Telegram's current account/API restrictions still apply; the service does not bypass them or promise unlimited storage, bandwidth, or concurrency.
 
 ## Admin And Playback
 
-The dashboard is served at `/admin`. In a private chat with the bot, the configured administrator sends `/admin_token`; the bot returns a token derived internally from `BOT_TOKEN` and `ADMIN_ID`. This avoids another environment variable. Enter that token in the dashboard. Do not share it. The admin token is never logged or stored in `.env`.
+The dashboard is served at `/admin`. In a private chat with the bot, the configured administrator sends `/admin_token`; the bot returns a token derived internally from `BOT_TOKEN` and the first `ADMIN_IDS` value. This avoids another environment variable. Enter that token in the dashboard. Do not share it. The admin token is never logged or stored in `.env`.
 
 Course administration is available at `/admin/courses`; public published/free catalog browsing is at `/learn`. The manager supports course publishing/visibility, subject and chapter editing, drag ordering, existing Telegram-file linking, thumbnail selection, video/PDF preview, and safe hierarchy deletion. Deleting a course, subject, chapter, or content link preserves Telegram files by default; a separate confirmation is required to remove unreferenced Telegram messages. In the storage dashboard, the administrator can explicitly allow or revoke Telegram upload access per user; this does not grant admin permissions. `/api/v1/cms/*` provides CRUD, ordering, role administration, user controls, usage/history, activity, and overview APIs. The configured administrator is the super admin; moderators receive hashed, revocable tokens and a fixed role permission set. Sensitive administrator changes and denied permission attempts are audited.
 
@@ -67,9 +69,9 @@ In `/admin`, use **Play** on any stored video to open the built-in player. It us
 
 ## Deployment
 
-- Docker: build with `docker build -t hr-stream .`; provide the six variables as runtime secrets, never bake them into the image. The container runs as a non-root user; mount persistent storage at `/home/app/.hr-stream`.
-- Render: `render.yaml` declares the six variables and a session disk. Set their values in the Render dashboard and provision MongoDB separately.
-- Koyeb: `koyeb.yaml` deploys the existing Dockerfile on port `8000`; no buildpack is needed. Create Koyeb secrets named `api-id`, `api-hash`, `bot-token`, `admin-id`, `mongo-db-url`, `storage-channel-id`, and `telegram-user-session`. The manifest maps these secrets to the required environment variables; provision MongoDB separately. To create the session secret, run `python -m app.auth_setup login` locally, then `python -m app.auth_setup export` and enter its output as the `telegram-user-session` secret. Never commit or log session or credential values.
+- Docker: build with `docker build -t hr-stream .`; provide the required environment variables as runtime secrets, never bake them into the image. The container runs as a non-root user; mount persistent storage at `/home/app/.hr-stream` for the bot session and topic archive.
+- Render: `render.yaml` declares the new settings and a disk. Set their values in the Render dashboard and provision MongoDB separately. The user session itself is encrypted in MongoDB.
+- Koyeb: `koyeb.yaml` deploys the existing Dockerfile on port `8000`; no buildpack is needed. Create Koyeb secrets named `api-id`, `api-hash`, `bot-token`, `admin-ids`, `mongo-uri`, `encryption-key`, and `storage-channel-id`. The manifest maps these secrets to the required environment variables; `DB_NAME` defaults to `telegram_cloud`. Generate the encryption key locally using the command in Configuration, then save it as the `encryption-key` secret. Provision MongoDB separately; the encrypted user session is stored there.
 - VPS: keep `~/.hr-stream` on persistent storage, run behind HTTPS, and supervise `uvicorn app.main:app --host 0.0.0.0 --port 8000`.
 
 All non-secret tuning values (stream chunk size, concurrent streams, request limits, cache lifetime, upload cap, and signed-link TTL) use internal defaults in `app/config.py`; no additional environment settings are required. Rate limiting is process-local, so use one API process unless a shared limiter is added.

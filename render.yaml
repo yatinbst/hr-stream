@@ -11,9 +11,13 @@ services:
         sync: false
       - key: BOT_TOKEN
         sync: false
-      - key: ADMIN_ID
+      - key: ADMIN_IDS
         sync: false
-      - key: MONGO_DB_URL
+      - key: MONGO_URI
+        sync: false
+      - key: DB_NAME
+        value: telegram_cloud
+      - key: ENCRYPTION_KEY
         sync: false
       - key: STORAGE_CHANNEL_ID
         sync: false

@@ -11,8 +11,10 @@ def set_valid_environment(monkeypatch):
         "API_ID": "12345",
         "API_HASH": "telegram-api-hash",
         "BOT_TOKEN": "12345:bot-token",
-        "ADMIN_ID": "987654321",
-        "MONGO_DB_URL": "mongodb://localhost:27017/hr_stream",
+        "ADMIN_IDS": "987654321, 987654322",
+        "MONGO_URI": "mongodb://localhost:27017/hr_stream",
+        "DB_NAME": "hr_stream",
+        "ENCRYPTION_KEY": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
         "STORAGE_CHANNEL_ID": "-1001234567890",
     }
     for name, value in values.items():
@@ -27,31 +29,38 @@ def test_loads_only_requested_names_and_accepts_negative_channel_id(monkeypatch)
     settings.validate_runtime()
     assert settings.api_id == 12345
     assert settings.admin_id == 987654321
+    assert settings.admin_ids == (987654321, 987654322)
     assert settings.storage_channel_id == -1001234567890
     assert settings.mongo_db_url == "mongodb://localhost:27017/hr_stream"
+    assert settings.mongo_db_name == "hr_stream"
 
 
 def test_settings_repr_does_not_expose_credentials(monkeypatch):
     set_valid_environment(monkeypatch)
-    monkeypatch.setenv("TELEGRAM_USER_SESSION", "private-session-string")
+    monkeypatch.setenv("ENCRYPTION_KEY", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=")
 
     representation = repr(Settings.from_environment())
 
     assert "telegram-api-hash" not in representation
     assert "12345:bot-token" not in representation
     assert "mongodb://localhost:27017/hr_stream" not in representation
-    assert "private-session-string" not in representation
+    assert "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=" not in representation
 
 
-def test_loads_optional_hosted_telegram_session(monkeypatch):
+def test_supports_legacy_admin_and_mongo_environment_names(monkeypatch):
     set_valid_environment(monkeypatch)
-    monkeypatch.setenv("TELEGRAM_USER_SESSION", "hosted-session-string")
+    monkeypatch.delenv("ADMIN_IDS")
+    monkeypatch.delenv("MONGO_URI")
+    monkeypatch.setenv("ADMIN_ID", "987654321")
+    monkeypatch.setenv("MONGO_DB_URL", "mongodb://localhost:27017/legacy")
 
-    assert Settings.from_environment().telegram_user_session == "hosted-session-string"
+    settings = Settings.from_environment()
+    assert settings.admin_ids == (987654321,)
+    assert settings.mongo_db_url == "mongodb://localhost:27017/legacy"
 
 
 def test_missing_values_report_required_environment_names():
-    with pytest.raises(ConfigurationError, match="API_ID.*API_HASH.*BOT_TOKEN.*ADMIN_ID.*MONGO_DB_URL.*STORAGE_CHANNEL_ID"):
+    with pytest.raises(ConfigurationError, match="API_ID.*API_HASH.*BOT_TOKEN.*ADMIN_IDS.*MONGO_URI.*STORAGE_CHANNEL_ID.*ENCRYPTION_KEY"):
         Settings(0, "", "", 0, "", 0).validate_runtime()
 
 

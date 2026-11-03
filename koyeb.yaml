@@ -23,13 +23,15 @@ services:
         secret: api-hash
       - key: BOT_TOKEN
         secret: bot-token
-      - key: ADMIN_ID
-        secret: admin-id
-      - key: MONGO_DB_URL
-        secret: mongo-db-url
+      - key: ADMIN_IDS
+        secret: admin-ids
+      - key: MONGO_URI
+        secret: mongo-uri
+      - key: DB_NAME
+        value: telegram_cloud
+      - key: ENCRYPTION_KEY
+        secret: encryption-key
       - key: STORAGE_CHANNEL_ID
         secret: storage-channel-id
-      - key: TELEGRAM_USER_SESSION
-        secret: telegram-user-session
     docker:
       dockerfile: Dockerfile

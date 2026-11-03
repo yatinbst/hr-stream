@@ -14,8 +14,8 @@ from urllib.parse import quote, urlparse, urlsplit
 from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, StreamingResponse
 from pydantic import BaseModel, Field
+from cryptography.fernet import Fernet
 from telethon import TelegramClient, events, functions, types
-from telethon.sessions import StringSession
 
 from app.admin_auth import require_admin
 from app.cms import admin_router as cms_admin_router, public_router as cms_public_router
@@ -31,6 +31,7 @@ from app.config import (
     get_settings,
 )
 from app.database import connect_database
+from app.login import get_user_client, load_saved_user_client, register_login_handlers
 from app.ranges import InvalidRange, parse_range_header
 from app.security import (
     derive_admin_token,
@@ -47,10 +48,11 @@ from app.topic_archive import register_topic_archive_handlers
 settings = get_settings()
 
 
-def user_can_upload(user_record: dict | None, user_id: int, admin_id: int) -> bool:
+def user_can_upload(user_record: dict | None, user_id: int, admin_ids: int | tuple[int, ...]) -> bool:
     if user_record and user_record.get("banned"):
         return False
-    return user_id == admin_id or bool(user_record and user_record.get("upload_authorized"))
+    authorized_admin_ids = (admin_ids,) if isinstance(admin_ids, int) else admin_ids
+    return user_id in authorized_admin_ids or bool(user_record and user_record.get("upload_authorized"))
 
 
 class StructuredFormatter(logging.Formatter):
@@ -355,63 +357,68 @@ def create_api_key(database, payload: KeyCreateRequest) -> tuple[str, dict]:
 async def lifespan(app: FastAPI):
     settings.validate_runtime()
     settings.prepare_session_directory()
-    mongo_client, database = await connect_database(settings.mongo_db_url, "telegram_cloud")
+    cipher = Fernet(settings.encryption_key.encode("ascii"))
+    mongo_client, database = await connect_database(settings.mongo_db_url, settings.mongo_db_name)
     now = datetime.now(timezone.utc)
-    await database.admins.update_one(
-        {"telegram_user_id": settings.admin_id},
-        {"$setOnInsert": {
-            "role": "super_admin",
-            "permissions": ["*"],
-            "active": True,
-            "created_at": now,
-            "created_by": settings.admin_id,
-        }},
-        upsert=True,
-    )
-    user_session = StringSession(settings.telegram_user_session) if settings.telegram_user_session else str(settings.user_session_path)
-    user_client = TelegramClient(user_session, settings.api_id, settings.api_hash)
+    if settings.admin_id:
+        await database.admins.update_one(
+            {"telegram_user_id": settings.admin_id},
+            {"$setOnInsert": {
+                "role": "super_admin",
+                "permissions": ["*"],
+                "active": True,
+                "created_at": now,
+                "created_by": settings.admin_id,
+            }},
+            upsert=True,
+        )
     telegram_client = TelegramClient(str(settings.bot_session_path), settings.api_id, settings.api_hash)
     try:
-        await user_client.connect()
-        if not await user_client.is_user_authorized():
-            raise RuntimeError("Telegram user session is not authorized. Run `python -m app.auth_setup` in a secure terminal first.")
-        account = await user_client.get_me()
-        if not account or account.id != settings.admin_id:
-            raise RuntimeError("The authorized Telegram session does not match ADMIN_ID.")
         await telegram_client.start(bot_token=settings.bot_token)
         try:
             await configure_bot_commands(telegram_client)
         except Exception:
             logger.exception("Could not register Telegram command menu")
-        for session_path in (settings.user_session_path, settings.bot_session_path):
-            session_file = Path(f"{session_path}.session")
-            if session_file.exists():
-                os.chmod(session_file, 0o600)
+        session_file = Path(f"{settings.bot_session_path}.session")
+        if session_file.exists():
+            os.chmod(session_file, 0o600)
     except Exception:
         await telegram_client.disconnect()
-        await user_client.disconnect()
         mongo_client.close()
         raise
 
-    storage = TelegramStorage(telegram_client, user_client, settings.storage_channel_id, MAX_UPLOAD_BYTES)
+    storage = TelegramStorage(telegram_client, None, settings.storage_channel_id, MAX_UPLOAD_BYTES)
     storage.database = database
     app.state.mongo_client = mongo_client
     app.state.database = database
     app.state.telegram_client = telegram_client
-    app.state.user_client = user_client
-    app.state.mtproto_available = True
+    app.state.user_client = None
+    app.state.mtproto_available = False
+    app.state.session_cipher = cipher
+    app.state.session_lock = asyncio.Lock()
     app.state.storage = storage
     app.state.limiter = SlidingLimiter()
     app.state.metadata_cache = MetadataCache(METADATA_CACHE_TTL_SECONDS)
     app.state.stream_semaphore = asyncio.Semaphore(MAX_STREAMS)
     app.state.upload_tasks = {}
+    try:
+        user_client = await load_saved_user_client(database, settings, cipher)
+    except RuntimeError:
+        logger.warning("Stored Telegram user session could not be started; use /logout then /login to reset it")
+        user_client = None
+    if user_client:
+        app.state.user_client = user_client
+        app.state.mtproto_available = True
+        storage.mtproto_client = user_client
     register_bot_handlers(app)
     logger.info("Service started")
     try:
         yield
     finally:
         await telegram_client.disconnect()
-        await user_client.disconnect()
+        user_client = get_user_client(app)
+        if user_client:
+            await user_client.disconnect()
         mongo_client.close()
 
 
@@ -433,6 +440,10 @@ async def configure_bot_commands(client: TelegramClient) -> None:
         types.BotCommand(command="courses", description="Browse published courses"),
         types.BotCommand(command="continue", description="Continue recent course content"),
         types.BotCommand(command="update", description="Update topics (chat admins only)"),
+        types.BotCommand(command="login", description="Admin: log in to the user account"),
+        types.BotCommand(command="logout", description="Admin: log out the user account"),
+        types.BotCommand(command="status", description="Admin: show login status"),
+        types.BotCommand(command="resend", description="Admin: resend the login code"),
     ]
     await client(
         functions.bots.SetBotCommandsRequest(
@@ -771,6 +782,7 @@ async def admin_delete_file(file_id: str, request: Request):
 def register_bot_handlers(application: FastAPI) -> None:
     client = application.state.telegram_client
     database = application.state.database
+    register_login_handlers(client, application, database, settings, application.state.session_cipher)
 
     async def ensure_user(user_id: int, username: str | None):
         now = datetime.now(timezone.utc)
@@ -788,35 +800,12 @@ def register_bot_handlers(application: FastAPI) -> None:
     @client.on(events.NewMessage(pattern=r"^/help(?:@\w+)?$", incoming=True))
     async def help_handler(event):
         message = "Commands: /upload, /mystorage, /search query, /delete FILE_ID, /stats, /cancel, /courses, /continue, /update (chat admins only), /help."
-        if event.is_private and event.sender_id == settings.admin_id:
-            message += " Admin: /login, /logout, /admin_token, /course_new, /course_publish, /subject_new."
+        admin_ids = settings.admin_ids or ((settings.admin_id,) if settings.admin_id else ())
+        if event.is_private and event.sender_id in admin_ids:
+            message += " Admin: /login, /logout, /status, /resend."
+            if event.sender_id == settings.admin_id:
+                message += " Super-admin: /admin_token, /course_new, /course_publish, /subject_new."
         await event.reply(message)
-
-    @client.on(events.NewMessage(pattern=r"^/login(?:@\w+)?$", incoming=True))
-    async def mtproto_login_handler(event):
-        if not event.is_private or event.sender_id != settings.admin_id:
-            return
-        if application.state.mtproto_available and await application.state.user_client.is_user_authorized():
-            await event.reply("MTProto user session is already logged in.")
-            return
-        await event.reply(
-            "To log in, stop the service and run `python -m app.auth_setup login` in a secure terminal. "
-            "Enter the phone, OTP, and any 2FA password there, never in this chat; then restart the service."
-        )
-
-    @client.on(events.NewMessage(pattern=r"^/logout(?:@\w+)?$", incoming=True))
-    async def mtproto_logout_handler(event):
-        if not event.is_private or event.sender_id != settings.admin_id:
-            return
-        if not application.state.mtproto_available:
-            await event.reply("MTProto user session is already logged out.")
-            return
-        application.state.mtproto_available = False
-        await application.state.user_client.log_out()
-        await event.reply(
-            "MTProto user session logged out. Streaming and uploads are disabled until you run "
-            "`python -m app.auth_setup login` securely and restart the service."
-        )
 
     @client.on(events.NewMessage(pattern=r"^/admin_token(?:@\w+)?$", incoming=True))
     async def admin_token_handler(event):
@@ -827,8 +816,11 @@ def register_bot_handlers(application: FastAPI) -> None:
 
     @client.on(events.NewMessage(pattern=r"^/upload(?:@\w+)?$", incoming=True))
     async def upload_handler(event):
+        if not application.state.mtproto_available:
+            await event.reply("Please /login first to enable uploads.")
+            return
         user_record = await database.users.find_one({"telegram_user_id": event.sender_id})
-        if not user_can_upload(user_record, event.sender_id, settings.admin_id):
+        if not user_can_upload(user_record, event.sender_id, settings.admin_ids or settings.admin_id):
             await event.reply("This account is not authorized to upload. Ask the administrator for upload access.")
             return
         await event.reply("Send the file as a document, video, audio file, or photo. Upload size is subject to Telegram limits and the server configuration.")
@@ -877,6 +869,10 @@ def register_bot_handlers(application: FastAPI) -> None:
 
     @client.on(events.NewMessage(pattern=r"^/cancel(?:@\w+)?$", incoming=True))
     async def cancel_handler(event):
+        admin_ids = settings.admin_ids or ((settings.admin_id,) if settings.admin_id else ())
+        if event.is_private and event.sender_id in admin_ids and await application.state.cancel_login_flow(event.sender_id):
+            await event.reply("Login cancelled.")
+            return
         task = application.state.upload_tasks.get(event.sender_id)
         if task and not task.done():
             task.cancel()
@@ -888,13 +884,13 @@ def register_bot_handlers(application: FastAPI) -> None:
     async def media_handler(event):
         user_id = event.sender_id
         if not application.state.mtproto_available:
-            await event.reply("Uploads are unavailable while the MTProto admin session is logged out.")
+            await event.reply("Please /login first to enable uploads.")
             return
         user_record = await database.users.find_one({"telegram_user_id": user_id})
         if user_record and user_record.get("banned"):
             await event.reply("Your account is currently restricted from uploading.")
             return
-        if not user_can_upload(user_record, user_id, settings.admin_id):
+        if not user_can_upload(user_record, user_id, settings.admin_ids or settings.admin_id):
             await event.reply("This account is not authorized to upload. Ask the administrator for upload access.")
             return
         user_limit = user_record.get("max_upload_bytes") if user_record else None
@@ -934,4 +930,4 @@ def register_bot_handlers(application: FastAPI) -> None:
             application.state.upload_tasks.pop(user_id, None)
 
     register_course_handlers(client, database, settings)
-    register_topic_archive_handlers(client, settings)
+    register_topic_archive_handlers(client, settings, application)

@@ -110,7 +110,8 @@ def test_update_requires_chat_admin(tmp_path):
 
     client = FakeClient()
     settings = SimpleNamespace(session_directory=tmp_path, admin_id=42)
-    register_topic_archive_handlers(client, settings)
+    application = SimpleNamespace(state=SimpleNamespace(user_client=client, mtproto_available=True))
+    register_topic_archive_handlers(client, settings, application)
 
     for is_group in (True, False):
         assert asyncio.run(invoke(client, is_group)) == ["Only a group or channel admin can run /update."]

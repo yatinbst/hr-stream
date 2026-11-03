@@ -305,7 +305,7 @@ def test_telegram_command_menu_is_registered():
     request = asyncio.run(run())
     assert {command.command for command in request.commands} == {
         "start", "help", "upload", "mystorage", "search", "delete", "stats", "cancel",
-        "courses", "continue", "update",
+        "courses", "continue", "update", "login", "logout", "status", "resend",
     }
 
 

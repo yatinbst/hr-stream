@@ -7,6 +7,8 @@ from pathlib import Path
 
 from telethon import TelegramClient, events, utils
 
+from app.login import get_user_client
+
 
 COMMAND_PATTERN = re.compile(r"^\s*/[a-zA-Z0-9_]+(?:@\w+)?(?:\s|$)")
 logger = logging.getLogger(__name__)
@@ -189,7 +191,7 @@ def _media_info(message) -> tuple[str | None, str | None]:
     return item_type, file_id or str(document.id)
 
 
-def register_topic_archive_handlers(client: TelegramClient, settings) -> None:
+def register_topic_archive_handlers(client: TelegramClient, settings, application) -> None:
     configured_path = os.getenv("TOPIC_ARCHIVE_PATH", "").strip()
     path = Path(configured_path) if configured_path else settings.session_directory / "topic_archive.sqlite3"
     archive = TopicArchive(path)
@@ -215,13 +217,17 @@ def register_topic_archive_handlers(client: TelegramClient, settings) -> None:
         if not await is_chat_admin(event):
             await event.respond("Only a group or channel admin can run /update.")
             return
+        user_client = get_user_client(application)
+        if user_client is None:
+            await event.respond("Please /login first.")
+            return
 
         chat_id = int(event.chat_id)
         last_id = archive.last_processed_message_id(chat_id)
         summaries_by_topic = {}
         batch = []
         try:
-            async for message in client.iter_messages(
+            async for message in user_client.iter_messages(
                 chat_id,
                 min_id=last_id,
                 max_id=event.id,
