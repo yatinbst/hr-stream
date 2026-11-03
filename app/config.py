@@ -60,7 +60,7 @@ class Settings:
             storage_channel_id=_integer_setting("STORAGE_CHANNEL_ID"),
             admin_ids=admin_ids,
             mongo_db_name=os.getenv("DB_NAME", "telegram_cloud").strip(),
-            encryption_key=os.getenv("ENCRYPTION_KEY", "151e8c3f3f1a3c551a2452c410582ff69e9f3a36e730b9bfda40f08513dfa845").strip(),
+            encryption_key=os.getenv("ENCRYPTION_KEY", "").strip(),
         )
 
     def validate_runtime(self) -> None:
