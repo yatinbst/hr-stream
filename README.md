@@ -1,1 +1,61 @@
-# hr-stream
+# Telegram Cloud Storage and Streaming
+
+FastAPI and Telethon store media in a private Telegram channel and serve byte-range playback from Telegram. MongoDB stores metadata and API-key records. No external object storage is used.
+
+## Configuration
+
+The only application environment variables are in `.env.example`:
+
+- `API_ID`, `API_HASH`: Telegram application credentials from [my.telegram.org](https://my.telegram.org).
+- `BOT_TOKEN`: bot token from BotFather.
+- `ADMIN_ID`: numeric Telegram ID of the administrator.
+- `MONGO_DB_URL`: MongoDB connection URI.
+- `STORAGE_CHANNEL_ID`: integer channel ID; negative IDs are supported.
+
+Copy `.env.example` to `.env` and fill in all six values. A blank local `.env` is included as a private template. The service fails at startup with the names of missing or malformed settings; it does not supply fake credentials. `.env` and Telethon session files are excluded from Git.
+
+## First-Time Setup
+
+1. Create a Telegram bot and a private channel. Add both the bot and the Telegram user account used for MTProto as channel administrators. The bot posts incoming uploads; the user session reads and streams stored messages and performs admin file deletion.
+2. Install Python 3.11+ and dependencies, then fill in `.env`:
+
+   ```sh
+   python -m venv .venv
+   . .venv/bin/activate
+   pip install -r requirements.txt
+   ```
+
+3. Run `python -m app.auth_setup` in a secure interactive terminal. On first authorization, Telethon prompts for the phone number, OTP, and (if enabled) 2FA password. It stores the user session in `~/.hr-stream/user.session` with private directory/file permissions. Do not copy it into the repository or expose it to the frontend. Re-running setup reuses an authorized session; normal service restarts do not request an OTP.
+4. Start the service with `uvicorn app.main:app --host 0.0.0.0 --port 8000`. Configure a persistent volume for `~/.hr-stream` on hosted deployments or the user session must be authorized again after the volume is lost.
+5. Open the bot and send `/start`, then send files. Commands include `/upload`, `/mystorage`, `/search`, `/delete`, `/stats`, and `/cancel`.
+
+Both the bot and user account need access to the private storage channel. Upload limits remain subject to Telegram's current account/API restrictions; the service does not bypass them or promise unlimited storage, bandwidth, or concurrency.
+
+## Admin And Playback
+
+The dashboard is served at `/admin`. In a private chat with the bot, the configured administrator sends `/admin_token`; the bot returns a token derived internally from `BOT_TOKEN` and `ADMIN_ID`. This avoids another environment variable. Enter that token in the dashboard. Do not share it. The admin token is never logged or stored in `.env`.
+
+Create an API key from the dashboard or `POST /api/v1/admin/api-keys`. Keys must be scoped to a Telegram `owner_id` or explicit `allowed_file_ids`; they can also have permissions, domain restrictions, request limits, and an expiration. Plaintext API keys are returned only at creation/regeneration and are stored as hashes.
+
+Use the API key with `POST /api/v1/playback/{file_id}` to obtain a signed, expiring URL for an HTML5 `<video>` source. The signing secret is derived internally from `API_HASH` and `BOT_TOKEN`. Revoking the API key invalidates its signed playback URLs. Use HTTPS at the hosting provider or reverse proxy.
+
+## Endpoints
+
+- `GET /health`: minimal readiness endpoint.
+- `GET|HEAD /api/v1/stream/{file_id}`: API-key or signed-URL playback with single byte-range support.
+- `GET /api/v1/info/{file_id}`, `GET /api/v1/files`: API key with `read` permission.
+- `POST /api/v1/playback/{file_id}`: API key with `stream` permission; creates a signed URL.
+- `/api/v1/admin/*`: dashboard metrics, files, users, upload history, and API-key management; requires the derived admin token in `X-Admin-Token`.
+
+## Deployment
+
+- Docker: build with `docker build -t hr-stream .`; provide the six variables as runtime secrets, never bake them into the image. The container runs as a non-root user; mount persistent storage at `/home/app/.hr-stream`.
+- Render: `render.yaml` declares the six variables and a session disk. Set their values in the Render dashboard and provision MongoDB separately.
+- Koyeb: use `koyeb.yaml` and `Dockerfile`, set the six values in the Koyeb dashboard, provision MongoDB, and attach persistent storage at `/home/app/.hr-stream`.
+- VPS: keep `~/.hr-stream` on persistent storage, run behind HTTPS, and supervise `uvicorn app.main:app --host 0.0.0.0 --port 8000`.
+
+All non-secret tuning values (stream chunk size, concurrent streams, request limits, cache lifetime, upload cap, and signed-link TTL) use internal defaults in `app/config.py`; no additional environment settings are required. Rate limiting is process-local, so use one API process unless a shared limiter is added.
+
+## Tests
+
+Run `pip install -r requirements.txt pytest` and `pytest`. Offline tests cover range behavior, API authentication, signing, and the admin page. Live Telegram upload/seek/concurrency and MongoDB integration checks require real credentials and a configured private channel/database.

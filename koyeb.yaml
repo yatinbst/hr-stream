@@ -1,0 +1,17 @@
+name: hr-stream
+services:
+  - name: api
+    type: web
+    instance_types:
+      - type: nano
+        min_scale: 1
+        max_scale: 1
+    regions:
+      - was
+    ports:
+      - port: 8000
+        protocol: http
+    routes:
+      - path: /
+    docker:
+      dockerfile: Dockerfile

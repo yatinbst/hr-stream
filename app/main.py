@@ -1,0 +1,685 @@
+import asyncio
+import json
+import logging
+import os
+import re
+import time
+import uuid
+from collections import OrderedDict
+from contextlib import asynccontextmanager
+from datetime import datetime, timezone
+from pathlib import Path
+from urllib.parse import quote, urlparse
+
+from fastapi import FastAPI, HTTPException, Request, Response
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from pydantic import BaseModel, Field
+from telethon import TelegramClient, events
+
+from app.config import (
+    MAX_STREAMS,
+    MAX_UPLOAD_BYTES,
+    METADATA_CACHE_TTL_SECONDS,
+    RATE_LIMIT_PER_MINUTE,
+    SIGNED_URL_TTL_SECONDS,
+    STREAM_CHUNK_SIZE,
+    get_settings,
+)
+from app.database import connect_database
+from app.ranges import InvalidRange, parse_range_header
+from app.security import (
+    derive_admin_token,
+    derive_playback_secret,
+    generate_api_key,
+    hash_api_key,
+    sign_playback,
+    verify_playback,
+)
+from app.telegram_storage import TelegramStorage
+
+settings = get_settings()
+
+
+class StructuredFormatter(logging.Formatter):
+    def format(self, record):
+        excluded = {
+            "args", "asctime", "created", "exc_info", "exc_text", "filename", "funcName", "levelname",
+            "levelno", "lineno", "message", "module", "msecs", "msg", "name", "pathname", "process",
+            "processName", "relativeCreated", "stack_info", "thread", "threadName",
+        }
+        payload = {
+            "timestamp": datetime.fromtimestamp(record.created, timezone.utc).isoformat(),
+            "level": record.levelname,
+            "logger": record.name,
+            "message": record.getMessage(),
+        }
+        payload.update({key: value for key, value in record.__dict__.items() if key not in excluded and not key.startswith("_")})
+        if record.exc_info:
+            payload["exception"] = self.formatException(record.exc_info)
+        return json.dumps(payload, default=str)
+
+
+logging.basicConfig(level=logging.INFO, handlers=[logging.StreamHandler()], force=True)
+for handler in logging.getLogger().handlers:
+    handler.setFormatter(StructuredFormatter())
+logger = logging.getLogger("hr_stream")
+
+
+class KeyCreateRequest(BaseModel):
+    name: str = Field(min_length=1, max_length=80)
+    permissions: list[str] = Field(default_factory=lambda: ["stream", "read"])
+    owner_id: int | None = None
+    allowed_file_ids: list[str] = Field(default_factory=list)
+    allowed_domains: list[str] = Field(default_factory=list)
+    request_limit_per_minute: int = Field(default=60, ge=1, le=10000)
+    expires_at: datetime | None = None
+
+
+class SlidingLimiter:
+    def __init__(self):
+        self._events: dict[str, list[float]] = {}
+        self._lock = asyncio.Lock()
+
+    async def allow(self, identity: str, limit: int, window: int = 60) -> bool:
+        now = time.monotonic()
+        async with self._lock:
+            events_for_key = [stamp for stamp in self._events.get(identity, []) if now - stamp < window]
+            if len(events_for_key) >= limit:
+                self._events[identity] = events_for_key
+                return False
+            events_for_key.append(now)
+            self._events[identity] = events_for_key
+            return True
+
+
+class MetadataCache:
+    def __init__(self, ttl_seconds: int, max_entries: int = 512):
+        self.ttl_seconds = ttl_seconds
+        self.max_entries = max_entries
+        self.entries = OrderedDict()
+
+    def get(self, file_id: str):
+        entry = self.entries.get(file_id)
+        if not entry:
+            return None
+        expires_at, record = entry
+        if expires_at <= time.monotonic():
+            self.entries.pop(file_id, None)
+            return None
+        self.entries.move_to_end(file_id)
+        return record
+
+    def set(self, file_id: str, record: dict) -> None:
+        if self.ttl_seconds <= 0:
+            return
+        self.entries[file_id] = (time.monotonic() + self.ttl_seconds, record)
+        self.entries.move_to_end(file_id)
+        while len(self.entries) > self.max_entries:
+            self.entries.popitem(last=False)
+
+    def pop(self, file_id: str) -> None:
+        self.entries.pop(file_id, None)
+
+
+async def get_file_record(request: Request, file_id: str) -> dict | None:
+    record = request.app.state.metadata_cache.get(file_id)
+    if record is None:
+        record = await request.app.state.database.files.find_one({"file_id": file_id})
+        if record:
+            request.app.state.metadata_cache.set(file_id, record)
+    return record
+
+
+def public_file(record: dict) -> dict:
+    return {
+        "file_id": record["file_id"],
+        "filename": record["filename"],
+        "file_size": record["file_size"],
+        "mime_type": record["mime_type"],
+        "uploaded_at": record["uploaded_at"].isoformat(),
+    }
+
+
+def _is_expired(expires_at: datetime | None, now: datetime | None = None) -> bool:
+    if not expires_at:
+        return False
+    if expires_at.tzinfo is None:
+        expires_at = expires_at.replace(tzinfo=timezone.utc)
+    return expires_at <= (now or datetime.now(timezone.utc))
+
+
+def _check_file_access(key_record: dict, file_record: dict) -> None:
+    owner_id = key_record.get("owner_id")
+    if owner_id is not None and file_record.get("owner_id") != owner_id:
+        raise HTTPException(status_code=403, detail="File is outside this API key's scope")
+    allowed_file_ids = key_record.get("allowed_file_ids", [])
+    if allowed_file_ids and file_record.get("file_id") not in allowed_file_ids:
+        raise HTTPException(status_code=403, detail="File is outside this API key's scope")
+
+
+def _domain_allowed(request: Request, allowed_domains: list[str]) -> bool:
+    if not allowed_domains:
+        return True
+    origin = request.headers.get("origin") or request.headers.get("referer")
+    hostname = (urlparse(origin).hostname or "").lower() if origin else ""
+    return any(hostname == domain.lower().lstrip(".") or hostname.endswith("." + domain.lower().lstrip(".")) for domain in allowed_domains)
+
+
+async def _api_key_from_request(request: Request) -> dict:
+    raw_key = request.headers.get("x-api-key")
+    authorization = request.headers.get("authorization", "")
+    if not raw_key and authorization.lower().startswith("bearer "):
+        raw_key = authorization[7:].strip()
+    if not raw_key:
+        raise HTTPException(status_code=401, detail="API key required")
+
+    database = request.app.state.database
+    key_record = await database.api_keys.find_one({"key_hash": hash_api_key(raw_key), "revoked": {"$ne": True}})
+    if not key_record:
+        raise HTTPException(status_code=401, detail="Invalid API key")
+    now = datetime.now(timezone.utc)
+    expires_at = key_record.get("expires_at")
+    if _is_expired(expires_at, now):
+        raise HTTPException(status_code=401, detail="API key expired")
+    if not _domain_allowed(request, key_record.get("allowed_domains", [])):
+        raise HTTPException(status_code=403, detail="Origin is not allowed")
+    if not await request.app.state.limiter.allow(
+        key_record["key_id"], key_record.get("request_limit_per_minute", RATE_LIMIT_PER_MINUTE)
+    ):
+        raise HTTPException(status_code=429, detail="API key rate limit exceeded")
+    await database.api_keys.update_one({"_id": key_record["_id"]}, {"$set": {"last_used_at": now}, "$inc": {"request_count": 1}})
+    date = now.strftime("%Y-%m-%d")
+    await database.usage_statistics.update_one(
+        {"date": date, "kind": "api_request", "key_id": key_record["key_id"]},
+        {"$inc": {"count": 1}, "$setOnInsert": {"created_at": now}},
+        upsert=True,
+    )
+    return key_record
+
+
+async def authorize(request: Request, permission: str, file_id: str | None = None, allow_signed: bool = False) -> dict:
+    signed_parameters = {"key", "expires", "sig"}.intersection(request.query_params.keys())
+    if allow_signed and signed_parameters:
+        key_id = request.query_params.get("key")
+        expires = request.query_params.get("expires", "")
+        signature = request.query_params.get("sig", "")
+        try:
+            expiry = int(expires)
+        except ValueError:
+            expiry = 0
+        if key_id and verify_playback(
+            file_id or "", key_id, expiry, signature, derive_playback_secret(settings.api_hash, settings.bot_token)
+        ):
+            record = await request.app.state.database.api_keys.find_one({"key_id": key_id, "revoked": {"$ne": True}})
+            if record and not _is_expired(record.get("expires_at")):
+                if permission in record.get("permissions", []) and _domain_allowed(request, record.get("allowed_domains", [])):
+                    if file_id is None or not record.get("allowed_file_ids") or file_id in record["allowed_file_ids"]:
+                        if not await request.app.state.limiter.allow(
+                            record["key_id"], record.get("request_limit_per_minute", RATE_LIMIT_PER_MINUTE)
+                        ):
+                            raise HTTPException(status_code=429, detail="API key rate limit exceeded")
+                        await request.app.state.database.api_keys.update_one(
+                            {"_id": record["_id"]}, {"$set": {"last_used_at": datetime.now(timezone.utc)}, "$inc": {"request_count": 1}}
+                        )
+                        now = datetime.now(timezone.utc)
+                        await request.app.state.database.usage_statistics.update_one(
+                            {"date": now.strftime("%Y-%m-%d"), "kind": "api_request", "key_id": record["key_id"]},
+                            {"$inc": {"count": 1}, "$setOnInsert": {"created_at": now}},
+                            upsert=True,
+                        )
+                        return record
+        raise HTTPException(status_code=401, detail="Invalid or expired playback link")
+
+    key_record = await _api_key_from_request(request)
+    if permission not in key_record.get("permissions", []):
+        raise HTTPException(status_code=403, detail="API key lacks the required permission")
+    if file_id and key_record.get("allowed_file_ids") and file_id not in key_record["allowed_file_ids"]:
+        raise HTTPException(status_code=403, detail="File is outside this API key's scope")
+    return key_record
+
+
+async def require_admin(request: Request) -> None:
+    presented = request.headers.get("x-admin-token", "")
+    expected = derive_admin_token(settings.bot_token, settings.admin_id)
+    import hmac
+
+    if not expected or not hmac.compare_digest(presented, expected):
+        raise HTTPException(status_code=401, detail="Admin authorization required")
+
+
+def create_api_key(database, payload: KeyCreateRequest) -> tuple[str, dict]:
+    raw_key = generate_api_key()
+    record = {
+        "key_id": uuid.uuid4().hex,
+        "key_hash": hash_api_key(raw_key),
+        "name": payload.name,
+        "permissions": sorted(set(payload.permissions)),
+        "owner_id": payload.owner_id,
+        "allowed_file_ids": list(set(payload.allowed_file_ids)),
+        "allowed_domains": [domain.strip().lower() for domain in payload.allowed_domains],
+        "request_limit_per_minute": payload.request_limit_per_minute,
+        "expires_at": payload.expires_at,
+        "created_at": datetime.now(timezone.utc),
+        "revoked": False,
+        "request_count": 0,
+    }
+    return raw_key, record
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    settings.validate_runtime()
+    settings.prepare_session_directory()
+    mongo_client, database = await connect_database(settings.mongo_db_url, "telegram_cloud")
+    user_client = TelegramClient(str(settings.user_session_path), settings.api_id, settings.api_hash)
+    telegram_client = TelegramClient(str(settings.bot_session_path), settings.api_id, settings.api_hash)
+    try:
+        await user_client.connect()
+        if not await user_client.is_user_authorized():
+            raise RuntimeError("Telegram user session is not authorized. Run `python -m app.auth_setup` in a secure terminal first.")
+        await telegram_client.start(bot_token=settings.bot_token)
+        for session_path in (settings.user_session_path, settings.bot_session_path):
+            session_file = Path(f"{session_path}.session")
+            if session_file.exists():
+                os.chmod(session_file, 0o600)
+    except Exception:
+        await telegram_client.disconnect()
+        await user_client.disconnect()
+        mongo_client.close()
+        raise
+
+    storage = TelegramStorage(telegram_client, user_client, settings.storage_channel_id, MAX_UPLOAD_BYTES)
+    storage.database = database
+    app.state.mongo_client = mongo_client
+    app.state.database = database
+    app.state.telegram_client = telegram_client
+    app.state.user_client = user_client
+    app.state.storage = storage
+    app.state.limiter = SlidingLimiter()
+    app.state.metadata_cache = MetadataCache(METADATA_CACHE_TTL_SECONDS)
+    app.state.stream_semaphore = asyncio.Semaphore(MAX_STREAMS)
+    app.state.upload_tasks = {}
+    register_bot_handlers(app)
+    logger.info("Service started")
+    try:
+        yield
+    finally:
+        await telegram_client.disconnect()
+        await user_client.disconnect()
+        mongo_client.close()
+
+
+app = FastAPI(title="hr-stream", version="1.0.0", lifespan=lifespan)
+
+
+@app.get("/admin", include_in_schema=False)
+async def admin_page():
+    return FileResponse(Path(__file__).parent / "static" / "admin.html")
+
+
+@app.get("/health")
+async def health(request: Request):
+    database = getattr(request.app.state, "database", None)
+    if database is None:
+        return JSONResponse({"status": "starting"}, status_code=503)
+    try:
+        await database.command("ping")
+    except Exception:
+        return JSONResponse({"status": "unavailable"}, status_code=503)
+    return {"status": "ok"}
+
+
+@app.get("/api/v1/info/{file_id}")
+async def file_info(file_id: str, request: Request):
+    key_record = await authorize(request, "read", file_id)
+    record = await get_file_record(request, file_id)
+    if not record:
+        raise HTTPException(status_code=404, detail="File not found")
+    _check_file_access(key_record, record)
+    return public_file(record)
+
+
+@app.get("/api/v1/files")
+async def list_files(request: Request, limit: int = 100, offset: int = 0):
+    key_record = await authorize(request, "read")
+    limit = min(max(limit, 1), 500)
+    query = {}
+    if key_record.get("owner_id") is not None:
+        query["owner_id"] = key_record["owner_id"]
+    if key_record.get("allowed_file_ids"):
+        query["file_id"] = {"$in": key_record["allowed_file_ids"]}
+    cursor = request.app.state.database.files.find(query).sort("uploaded_at", -1).skip(max(offset, 0)).limit(limit)
+    return {"files": [public_file(record) async for record in cursor], "limit": limit, "offset": max(offset, 0)}
+
+
+@app.get("/api/v1/stream/{file_id}")
+async def stream_file(file_id: str, request: Request):
+    key_record = await authorize(request, "stream", file_id, allow_signed=True)
+    record = await get_file_record(request, file_id)
+    if not record:
+        raise HTTPException(status_code=404, detail="File not found")
+    _check_file_access(key_record, record)
+    size = int(record["file_size"])
+    try:
+        start, end = parse_range_header(request.headers.get("range"), size)
+    except InvalidRange:
+        return Response(status_code=416, headers={"Content-Range": f"bytes */{size}", "Accept-Ranges": "bytes"})
+    partial = request.headers.get("range") is not None
+    length = max(0, end - start + 1) if size else 0
+    headers = {
+        "Accept-Ranges": "bytes",
+        "Content-Length": str(length),
+        "Content-Disposition": f"inline; filename*=UTF-8''{quote(record['filename'])}",
+        "Cache-Control": "private, no-store",
+        "X-Content-Type-Options": "nosniff",
+    }
+    if partial:
+        headers["Content-Range"] = f"bytes {start}-{end}/{size}"
+    status_code = 206 if partial else 200
+    session_id = uuid.uuid4().hex
+    database = request.app.state.database
+    if request.method == "HEAD":
+        return Response(status_code=status_code, media_type=record["mime_type"], headers=headers)
+    if request.app.state.stream_semaphore.locked():
+        raise HTTPException(status_code=503, detail="Streaming capacity reached")
+    await request.app.state.stream_semaphore.acquire()
+    created_at = datetime.now(timezone.utc)
+    try:
+        await database.streaming_sessions.insert_one({
+            "session_id": session_id,
+            "file_id": file_id,
+            "key_id": key_record["key_id"],
+            "started_at": created_at,
+            "expires_at": datetime.fromtimestamp(created_at.timestamp() + 86400, timezone.utc),
+            "bytes_served": 0,
+            "status": "active",
+        })
+    except Exception:
+        request.app.state.stream_semaphore.release()
+        raise
+
+    async def content():
+        served = 0
+        status = "completed"
+        try:
+            async for chunk in request.app.state.storage.iter_file(record, start, length, STREAM_CHUNK_SIZE):
+                if await request.is_disconnected():
+                    status = "disconnected"
+                    break
+                served += len(chunk)
+                yield chunk
+        except asyncio.CancelledError:
+            status = "cancelled"
+            raise
+        except Exception:
+            status = "error"
+            logger.exception("Telegram stream failed", extra={"file_id": file_id, "session_id": session_id})
+            raise
+        finally:
+            await database.streaming_sessions.update_one(
+                {"session_id": session_id},
+                {"$set": {"status": status, "ended_at": datetime.now(timezone.utc), "bytes_served": served}},
+            )
+            if served:
+                await database.usage_statistics.update_one(
+                    {"date": datetime.now(timezone.utc).strftime("%Y-%m-%d"), "kind": "bandwidth"},
+                    {"$inc": {"bytes": served}, "$setOnInsert": {"created_at": datetime.now(timezone.utc)}},
+                    upsert=True,
+                )
+            request.app.state.stream_semaphore.release()
+
+    return StreamingResponse(content(), status_code=status_code, media_type=record["mime_type"], headers=headers)
+
+
+@app.head("/api/v1/stream/{file_id}")
+async def head_stream_file(file_id: str, request: Request):
+    return await stream_file(file_id, request)
+
+
+@app.post("/api/v1/playback/{file_id}")
+async def create_playback_url(file_id: str, request: Request):
+    key_record = await authorize(request, "stream", file_id)
+    record = await get_file_record(request, file_id)
+    if not record:
+        raise HTTPException(status_code=404, detail="File not found")
+    _check_file_access(key_record, record)
+    expires = int(time.time()) + SIGNED_URL_TTL_SECONDS
+    signature = sign_playback(
+        file_id, key_record["key_id"], expires, derive_playback_secret(settings.api_hash, settings.bot_token)
+    )
+    url = f"{str(request.base_url).rstrip('/')}/api/v1/stream/{quote(file_id)}?key={key_record['key_id']}&expires={expires}&sig={signature}"
+    return {"url": url, "expires_at": datetime.fromtimestamp(expires, timezone.utc).isoformat()}
+
+
+@app.post("/api/v1/admin/api-keys")
+async def admin_create_key(payload: KeyCreateRequest, request: Request):
+    await require_admin(request)
+    valid_permissions = {"stream", "read"}
+    if not payload.permissions or not set(payload.permissions).issubset(valid_permissions):
+        raise HTTPException(status_code=422, detail="Permissions must be one or more of: stream, read")
+    if payload.owner_id is None and not payload.allowed_file_ids:
+        raise HTTPException(status_code=422, detail="Set owner_id or allowed_file_ids to scope this key")
+    raw_key, record = create_api_key(request.app.state.database, payload)
+    await request.app.state.database.api_keys.insert_one(record)
+    return {"key": raw_key, "key_id": record["key_id"], "name": record["name"], "permissions": record["permissions"]}
+
+
+@app.get("/api/v1/admin/api-keys")
+async def admin_list_keys(request: Request):
+    await require_admin(request)
+    cursor = request.app.state.database.api_keys.find({}, {"key_hash": 0}).sort("created_at", -1)
+    records = []
+    async for record in cursor:
+        record["_id"] = str(record["_id"])
+        records.append(record)
+    return {"api_keys": records}
+
+
+@app.delete("/api/v1/admin/api-keys/{key_id}")
+async def admin_revoke_key(key_id: str, request: Request):
+    await require_admin(request)
+    result = await request.app.state.database.api_keys.update_one({"key_id": key_id}, {"$set": {"revoked": True, "revoked_at": datetime.now(timezone.utc)}})
+    if not result.matched_count:
+        raise HTTPException(status_code=404, detail="API key not found")
+    return {"revoked": True, "key_id": key_id}
+
+
+@app.post("/api/v1/admin/api-keys/{key_id}/regenerate")
+async def admin_regenerate_key(key_id: str, request: Request):
+    await require_admin(request)
+    old = await request.app.state.database.api_keys.find_one({"key_id": key_id, "revoked": {"$ne": True}})
+    if not old:
+        raise HTTPException(status_code=404, detail="Active API key not found")
+    await request.app.state.database.api_keys.update_one({"_id": old["_id"]}, {"$set": {"revoked": True, "revoked_at": datetime.now(timezone.utc)}})
+    raw_key = generate_api_key()
+    old.update({
+        "key_id": uuid.uuid4().hex,
+        "key_hash": hash_api_key(raw_key),
+        "created_at": datetime.now(timezone.utc),
+        "revoked": False,
+        "request_count": 0,
+        "last_used_at": None,
+    })
+    old.pop("_id", None)
+    await request.app.state.database.api_keys.insert_one(old)
+    return {"key": raw_key, "key_id": old["key_id"], "name": old["name"]}
+
+
+@app.get("/api/v1/admin/dashboard")
+async def admin_dashboard(request: Request):
+    await require_admin(request)
+    database = request.app.state.database
+    file_stats = await database.files.aggregate([{"$group": {"_id": None, "count": {"$sum": 1}, "bytes": {"$sum": "$file_size"}}}]).to_list(1)
+    now = datetime.now(timezone.utc)
+    active_sessions = await database.streaming_sessions.count_documents({"status": "active", "started_at": {"$gte": datetime.fromtimestamp(now.timestamp() - 3600, timezone.utc)}})
+    usage = await database.usage_statistics.find({"kind": "bandwidth"}).to_list(10000)
+    api_requests = await database.usage_statistics.find({"kind": "api_request"}).to_list(10000)
+    return {
+        "users": await database.users.count_documents({}),
+        "files": file_stats[0]["count"] if file_stats else 0,
+        "telegram_storage_bytes": file_stats[0]["bytes"] if file_stats else 0,
+        "bandwidth_served_bytes": sum(item.get("bytes", 0) for item in usage),
+        "active_streams": active_sessions,
+        "api_requests": sum(item.get("count", 0) for item in api_requests),
+        "api_keys": await database.api_keys.count_documents({"revoked": {"$ne": True}}),
+        "upload_history": await database.upload_logs.count_documents({"created_at": {"$gte": datetime.fromtimestamp(now.timestamp() - 86400, timezone.utc)}}),
+    }
+
+
+@app.get("/api/v1/admin/users")
+async def admin_users(request: Request, limit: int = 100):
+    await require_admin(request)
+    cursor = request.app.state.database.users.find({}, {"_id": 0}).sort("created_at", -1).limit(min(max(limit, 1), 500))
+    return {"users": [user async for user in cursor]}
+
+
+@app.get("/api/v1/admin/files")
+async def admin_files(request: Request, limit: int = 100):
+    await require_admin(request)
+    cursor = request.app.state.database.files.find({}).sort("uploaded_at", -1).limit(min(max(limit, 1), 500))
+    return {"files": [public_file(record) async for record in cursor]}
+
+
+@app.get("/api/v1/admin/upload-history")
+async def admin_upload_history(request: Request, limit: int = 100):
+    await require_admin(request)
+    cursor = request.app.state.database.upload_logs.find({}, {"_id": 0}).sort("created_at", -1).limit(min(max(limit, 1), 500))
+    return {"uploads": [item async for item in cursor]}
+
+
+@app.delete("/api/v1/admin/files/{file_id}")
+async def admin_delete_file(file_id: str, request: Request):
+    await require_admin(request)
+    record = await request.app.state.database.files.find_one({"file_id": file_id})
+    if not record:
+        raise HTTPException(status_code=404, detail="File not found")
+    try:
+        await request.app.state.user_client.delete_messages(record["chat_id"], record["message_id"])
+    except Exception:
+        logger.exception("Admin could not delete Telegram storage message", extra={"file_id": file_id})
+        raise HTTPException(status_code=502, detail="Telegram could not delete the stored message")
+    await request.app.state.database.files.delete_one({"file_id": file_id})
+    request.app.state.metadata_cache.pop(file_id)
+    await request.app.state.database.api_keys.update_many(
+        {"allowed_file_ids": file_id}, {"$pull": {"allowed_file_ids": file_id}}
+    )
+    return {"deleted": True, "file_id": file_id}
+
+
+def register_bot_handlers(application: FastAPI) -> None:
+    client = application.state.telegram_client
+    database = application.state.database
+
+    async def ensure_user(user_id: int, username: str | None):
+        now = datetime.now(timezone.utc)
+        await database.users.update_one(
+            {"telegram_user_id": user_id},
+            {"$set": {"username": username, "last_seen_at": now}, "$setOnInsert": {"created_at": now}},
+            upsert=True,
+        )
+
+    @client.on(events.NewMessage(pattern=r"^/start(?:@\w+)?$", incoming=True))
+    async def start_handler(event):
+        await ensure_user(event.sender_id, getattr(await event.get_sender(), "username", None))
+        await event.reply("Welcome to your Telegram cloud storage. Send me a file to store it, or use /help for commands.")
+
+    @client.on(events.NewMessage(pattern=r"^/help(?:@\w+)?$", incoming=True))
+    async def help_handler(event):
+        await event.reply("Commands: /upload, /mystorage, /search query, /delete FILE_ID, /stats, /cancel, /help. Admin: /admin_token. Send a document or video to upload it.")
+
+    @client.on(events.NewMessage(pattern=r"^/admin_token(?:@\w+)?$", incoming=True))
+    async def admin_token_handler(event):
+        if not event.is_private or event.sender_id != settings.admin_id:
+            return
+        token = derive_admin_token(settings.bot_token, settings.admin_id)
+        await event.reply(f"Admin dashboard token. Keep this private:\n{token}")
+
+    @client.on(events.NewMessage(pattern=r"^/upload(?:@\w+)?$", incoming=True))
+    async def upload_handler(event):
+        await event.reply("Send the file as a document, video, audio file, or photo. Upload size is subject to Telegram limits and the server configuration.")
+
+    @client.on(events.NewMessage(pattern=r"^/mystorage(?:@\w+)?$", incoming=True))
+    async def list_handler(event):
+        cursor = database.files.find({"owner_id": event.sender_id}).sort("uploaded_at", -1).limit(20)
+        rows = [f"{item['file_id']} | {item['filename']} | {item['file_size']} bytes" async for item in cursor]
+        await event.reply("\n".join(rows) if rows else "No stored files yet.")
+
+    @client.on(events.NewMessage(pattern=r"^/search(?:@\w+)?(?:\s+(.+))?$", incoming=True))
+    async def search_handler(event):
+        term = event.pattern_match.group(1)
+        if not term:
+            await event.reply("Usage: /search words")
+            return
+        cursor = database.files.find({"owner_id": event.sender_id, "filename": {"$regex": re.escape(term[:100]), "$options": "i"}}).limit(20)
+        rows = [f"{item['file_id']} | {item['filename']}" async for item in cursor]
+        await event.reply("\n".join(rows) if rows else "No matching files.")
+
+    @client.on(events.NewMessage(pattern=r"^/delete(?:@\w+)?\s+([a-fA-F0-9]{32})$", incoming=True))
+    async def delete_handler(event):
+        file_id = event.pattern_match.group(1)
+        record = await database.files.find_one({"file_id": file_id, "owner_id": event.sender_id})
+        if not record:
+            await event.reply("File not found in your storage.")
+            return
+        try:
+            await client.delete_messages(record["chat_id"], record["message_id"])
+        except Exception:
+            logger.exception("Could not remove Telegram storage message", extra={"file_id": file_id})
+            await event.reply("Telegram could not delete this file. It remains in your catalog.")
+            return
+        await database.files.delete_one({"file_id": file_id, "owner_id": event.sender_id})
+        application.state.metadata_cache.pop(file_id)
+        await event.reply("File deleted.")
+
+    @client.on(events.NewMessage(pattern=r"^/stats(?:@\w+)?$", incoming=True))
+    async def stats_handler(event):
+        count = await database.files.count_documents({"owner_id": event.sender_id})
+        stats = await database.files.aggregate([
+            {"$match": {"owner_id": event.sender_id}},
+            {"$group": {"_id": None, "bytes": {"$sum": "$file_size"}}},
+        ]).to_list(1)
+        await event.reply(f"Files: {count}\nStored bytes: {stats[0]['bytes'] if stats else 0}")
+
+    @client.on(events.NewMessage(pattern=r"^/cancel(?:@\w+)?$", incoming=True))
+    async def cancel_handler(event):
+        task = application.state.upload_tasks.get(event.sender_id)
+        if task and not task.done():
+            task.cancel()
+            await event.reply("Upload cancelled.")
+        else:
+            await event.reply("No upload is currently running.")
+
+    @client.on(events.NewMessage(incoming=True, func=lambda event: event.is_private and bool(event.message.media)))
+    async def media_handler(event):
+        user_id = event.sender_id
+        if user_id in application.state.upload_tasks:
+            await event.reply("An upload is already in progress. Use /cancel before starting another.")
+            return
+        status_message = await event.reply("Preparing upload...")
+        last_update = 0.0
+        loop = asyncio.get_running_loop()
+
+        def progress(current, total):
+            nonlocal last_update
+            now = time.monotonic()
+            if total and (now - last_update >= 2 or current >= total):
+                last_update = now
+                percentage = min(100, int(current * 100 / total))
+                asyncio.run_coroutine_threadsafe(status_message.edit(f"Uploading: {percentage}%"), loop)
+
+        application.state.upload_tasks[user_id] = asyncio.current_task()
+        try:
+            sender = await event.get_sender()
+            await ensure_user(user_id, getattr(sender, "username", None))
+            record = await application.state.storage.store_message(event.message, user_id, progress)
+            await database.files.update_one({"file_id": record["file_id"]}, {"$setOnInsert": record}, upsert=True)
+            await database.upload_logs.insert_one({"file_id": record["file_id"], "owner_id": user_id, "created_at": datetime.now(timezone.utc), "status": "completed"})
+            await status_message.edit(f"Stored: {record['filename']} ({record['file_size']} bytes)\nFile ID: {record['file_id']}")
+        except asyncio.CancelledError:
+            await status_message.edit("Upload cancelled. A partially completed Telegram upload, if any, was not added to your catalog.")
+        except Exception as exc:
+            logger.exception("Telegram upload failed", extra={"user_id": user_id})
+            message = str(exc)[:300] if isinstance(exc, ValueError) else "Unexpected Telegram or database error. Try again later."
+            await status_message.edit(f"Upload failed: {message}")
+        finally:
+            application.state.upload_tasks.pop(user_id, None)

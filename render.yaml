@@ -1,0 +1,23 @@
+services:
+  - type: web
+    name: hr-stream
+    runtime: docker
+    plan: starter
+    healthCheckPath: /health
+    envVars:
+      - key: API_ID
+        sync: false
+      - key: API_HASH
+        sync: false
+      - key: BOT_TOKEN
+        sync: false
+      - key: ADMIN_ID
+        sync: false
+      - key: MONGO_DB_URL
+        sync: false
+      - key: STORAGE_CHANNEL_ID
+        sync: false
+    disk:
+      name: telegram-session
+      mountPath: /home/app/.hr-stream
+      sizeGB: 1
