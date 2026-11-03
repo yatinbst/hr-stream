@@ -13,5 +13,23 @@ services:
         protocol: http
     routes:
       - path: /
+        port: 8000
+    env:
+      - key: PORT
+        value: "8000"
+      - key: API_ID
+        secret: api-id
+      - key: API_HASH
+        secret: api-hash
+      - key: BOT_TOKEN
+        secret: bot-token
+      - key: ADMIN_ID
+        secret: admin-id
+      - key: MONGO_DB_URL
+        secret: mongo-db-url
+      - key: STORAGE_CHANNEL_ID
+        secret: storage-channel-id
+      - key: TELEGRAM_USER_SESSION
+        secret: telegram-user-session
     docker:
       dockerfile: Dockerfile

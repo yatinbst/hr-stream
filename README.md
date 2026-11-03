@@ -68,9 +68,8 @@ In `/admin`, use **Play** on any stored video to open the built-in player. It us
 ## Deployment
 
 - Docker: build with `docker build -t hr-stream .`; provide the six variables as runtime secrets, never bake them into the image. The container runs as a non-root user; mount persistent storage at `/home/app/.hr-stream`.
-- Koyeb: the service has no persistent session volume by default. After logging in locally with `python -m app.auth_setup login`, run `python -m app.auth_setup export` and set its output as the secret environment variable `TELEGRAM_USER_SESSION`. Never commit or log this session string.
 - Render: `render.yaml` declares the six variables and a session disk. Set their values in the Render dashboard and provision MongoDB separately.
-- Koyeb: use `koyeb.yaml` and `Dockerfile`, set the six values in the Koyeb dashboard, provision MongoDB, and attach persistent storage at `/home/app/.hr-stream`.
+- Koyeb: `koyeb.yaml` deploys the existing Dockerfile on port `8000`; no buildpack is needed. Create Koyeb secrets named `api-id`, `api-hash`, `bot-token`, `admin-id`, `mongo-db-url`, `storage-channel-id`, and `telegram-user-session`. The manifest maps these secrets to the required environment variables; provision MongoDB separately. To create the session secret, run `python -m app.auth_setup login` locally, then `python -m app.auth_setup export` and enter its output as the `telegram-user-session` secret. Never commit or log session or credential values.
 - VPS: keep `~/.hr-stream` on persistent storage, run behind HTTPS, and supervise `uvicorn app.main:app --host 0.0.0.0 --port 8000`.
 
 All non-secret tuning values (stream chunk size, concurrent streams, request limits, cache lifetime, upload cap, and signed-link TTL) use internal defaults in `app/config.py`; no additional environment settings are required. Rate limiting is process-local, so use one API process unless a shared limiter is added.
