@@ -16,6 +16,9 @@ from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Stre
 from pydantic import BaseModel, Field
 from telethon import TelegramClient, events, functions, types
 
+from app.admin_auth import require_admin
+from app.cms import admin_router as cms_admin_router, public_router as cms_public_router
+from app.course_bot import register_course_handlers
 from app.config import (
     MAX_STREAMS,
     MAX_UPLOAD_BYTES,
@@ -228,6 +231,11 @@ async def _api_key_from_request(request: Request) -> dict:
     expires_at = key_record.get("expires_at")
     if _is_expired(expires_at, now):
         raise HTTPException(status_code=401, detail="API key expired")
+    owner_id = key_record.get("owner_id")
+    if owner_id is not None:
+        user = await database.users.find_one({"telegram_user_id": owner_id}, {"banned": 1, "api_access": 1})
+        if user and (user.get("banned") or user.get("api_access") is False):
+            raise HTTPException(status_code=403, detail="User API access is disabled")
     if not _domain_allowed(request, key_record.get("allowed_domains", [])):
         raise HTTPException(status_code=403, detail="Origin is not allowed")
     if not await request.app.state.limiter.allow(
@@ -261,6 +269,11 @@ async def authorize(request: Request, permission: str, file_id: str | None = Non
                 file_id or "", owner_key, expiry, signature, derive_playback_secret(settings.api_hash, settings.bot_token)
             ):
                 raise HTTPException(status_code=401, detail="Invalid or expired playback link")
+            user = await request.app.state.database.users.find_one(
+                {"telegram_user_id": owner_id}, {"banned": 1, "api_access": 1}
+            )
+            if user and (user.get("banned") or user.get("api_access") is False):
+                raise HTTPException(status_code=403, detail="User playback access is disabled")
             if not await request.app.state.limiter.allow(owner_key, RATE_LIMIT_PER_MINUTE):
                 raise HTTPException(status_code=429, detail="Playback rate limit exceeded")
             now = datetime.now(timezone.utc)
@@ -311,15 +324,6 @@ async def authorize(request: Request, permission: str, file_id: str | None = Non
     return key_record
 
 
-async def require_admin(request: Request) -> None:
-    presented = request.headers.get("x-admin-token", "")
-    expected = derive_admin_token(settings.bot_token, settings.admin_id)
-    import hmac
-
-    if not expected or not hmac.compare_digest(presented, expected):
-        raise HTTPException(status_code=401, detail="Admin authorization required")
-
-
 def create_api_key(database, payload: KeyCreateRequest) -> tuple[str, dict]:
     raw_key = generate_api_key()
     record = {
@@ -344,6 +348,18 @@ async def lifespan(app: FastAPI):
     settings.validate_runtime()
     settings.prepare_session_directory()
     mongo_client, database = await connect_database(settings.mongo_db_url, "telegram_cloud")
+    now = datetime.now(timezone.utc)
+    await database.admins.update_one(
+        {"telegram_user_id": settings.admin_id},
+        {"$setOnInsert": {
+            "role": "super_admin",
+            "permissions": ["*"],
+            "active": True,
+            "created_at": now,
+            "created_by": settings.admin_id,
+        }},
+        upsert=True,
+    )
     user_client = TelegramClient(str(settings.user_session_path), settings.api_id, settings.api_hash)
     telegram_client = TelegramClient(str(settings.bot_session_path), settings.api_id, settings.api_hash)
     try:
@@ -391,6 +407,8 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(title="hr-stream", version="1.0.0", lifespan=lifespan)
+app.include_router(cms_admin_router)
+app.include_router(cms_public_router)
 
 
 async def configure_bot_commands(client: TelegramClient) -> None:
@@ -403,9 +421,16 @@ async def configure_bot_commands(client: TelegramClient) -> None:
         types.BotCommand(command="delete", description="Delete one of your files"),
         types.BotCommand(command="stats", description="Show your storage statistics"),
         types.BotCommand(command="cancel", description="Cancel the active upload"),
+        types.BotCommand(command="courses", description="Browse published courses"),
+        types.BotCommand(command="continue", description="Continue recent course content"),
         types.BotCommand(command="login", description="Admin: check MTProto login"),
         types.BotCommand(command="logout", description="Admin: log out of MTProto"),
         types.BotCommand(command="admin_token", description="Admin: open dashboard login"),
+        types.BotCommand(command="course_new", description="Admin: create a draft course"),
+        types.BotCommand(command="course_publish", description="Admin: publish a course ID"),
+        types.BotCommand(command="subject_new", description="Admin: add a subject to a course"),
+        types.BotCommand(command="chapter_new", description="Admin: add a chapter to a subject"),
+        types.BotCommand(command="content_new", description="Admin: link a Telegram file to a chapter"),
     ]
     await client(
         functions.bots.SetBotCommandsRequest(
@@ -424,6 +449,16 @@ async def root():
 @app.get("/admin", include_in_schema=False)
 async def admin_page():
     return FileResponse(Path(__file__).parent / "static" / "admin.html")
+
+
+@app.get("/admin/courses", include_in_schema=False)
+async def courses_admin_page():
+    return FileResponse(Path(__file__).parent / "static" / "courses.html")
+
+
+@app.get("/learn", include_in_schema=False)
+async def public_course_page():
+    return FileResponse(Path(__file__).parent / "static" / "learn.html")
 
 
 @app.get("/health")
@@ -564,7 +599,7 @@ async def create_playback_url(file_id: str, request: Request):
 
 @app.post("/api/v1/admin/playback/{file_id}")
 async def admin_playback_url(file_id: str, request: Request):
-    await require_admin(request)
+    await require_admin(request, "files.view")
     if not request.app.state.mtproto_available:
         raise HTTPException(status_code=503, detail="MTProto is logged out; authenticate again and restart the service")
     record = await get_file_record(request, file_id)
@@ -648,15 +683,24 @@ async def admin_dashboard(request: Request):
     file_stats = await database.files.aggregate([{"$group": {"_id": None, "count": {"$sum": 1}, "bytes": {"$sum": "$file_size"}}}]).to_list(1)
     now = datetime.now(timezone.utc)
     active_sessions = await database.streaming_sessions.count_documents({"status": "active", "started_at": {"$gte": datetime.fromtimestamp(now.timestamp() - 3600, timezone.utc)}})
+    active_users = await database.users.count_documents({"last_seen_at": {"$gte": datetime.fromtimestamp(now.timestamp() - 30 * 86400, timezone.utc)}})
     usage = await database.usage_statistics.find({"kind": "bandwidth"}).to_list(10000)
     api_requests = await database.usage_statistics.find({"kind": "api_request"}).to_list(10000)
+    recent_activity = await database.activity_logs.find({}, {"_id": 0}).sort("created_at", -1).limit(10).to_list(10)
     return {
         "users": await database.users.count_documents({}),
+        "active_users_30d": active_users,
         "files": file_stats[0]["count"] if file_stats else 0,
         "telegram_storage_bytes": file_stats[0]["bytes"] if file_stats else 0,
+        "videos": await database.contents.count_documents({"kind": "video"}),
+        "documents": await database.contents.count_documents({"kind": {"$in": ["pdf", "document", "zip"]}}),
+        "courses": await database.courses.count_documents({}),
+        "subjects": await database.subjects.count_documents({}),
+        "chapters": await database.chapters.count_documents({}),
         "bandwidth_served_bytes": sum(item.get("bytes", 0) for item in usage),
         "active_streams": active_sessions,
         "api_requests": sum(item.get("count", 0) for item in api_requests),
+        "recent_activity": recent_activity,
         "api_keys": await database.api_keys.count_documents({"revoked": {"$ne": True}}),
         "upload_history": await database.upload_logs.count_documents({"created_at": {"$gte": datetime.fromtimestamp(now.timestamp() - 86400, timezone.utc)}}),
     }
@@ -741,7 +785,7 @@ def register_bot_handlers(application: FastAPI) -> None:
 
     @client.on(events.NewMessage(pattern=r"^/help(?:@\w+)?$", incoming=True))
     async def help_handler(event):
-        await event.reply("Commands: /upload, /mystorage, /search query, /delete FILE_ID, /stats, /cancel, /help. Admin: /login, /logout, /admin_token. Send a document or video to upload it.")
+        await event.reply("Commands: /upload, /mystorage, /search query, /delete FILE_ID, /stats, /cancel, /courses, /continue, /help. Admin: /login, /logout, /admin_token, /course_new, /course_publish, /subject_new, /chapter_new, /content_new.")
 
     @client.on(events.NewMessage(pattern=r"^/login(?:@\w+)?$", incoming=True))
     async def mtproto_login_handler(event):
@@ -837,6 +881,15 @@ def register_bot_handlers(application: FastAPI) -> None:
         if not application.state.mtproto_available:
             await event.reply("Uploads are unavailable while the MTProto admin session is logged out.")
             return
+        user_record = await database.users.find_one({"telegram_user_id": user_id})
+        if user_record and user_record.get("banned"):
+            await event.reply("Your account is currently restricted from uploading.")
+            return
+        user_limit = user_record.get("max_upload_bytes") if user_record else None
+        message_size = int(getattr(getattr(event.message, "document", None), "size", 0) or 0)
+        if user_limit is not None and message_size > user_limit:
+            await event.reply(f"This file exceeds your upload limit of {user_limit} bytes.")
+            return
         if user_id in application.state.upload_tasks:
             await event.reply("An upload is already in progress. Use /cancel before starting another.")
             return
@@ -867,3 +920,5 @@ def register_bot_handlers(application: FastAPI) -> None:
             await status_message.edit(f"Upload failed: {message}")
         finally:
             application.state.upload_tasks.pop(user_id, None)
+
+    register_course_handlers(client, database, settings)

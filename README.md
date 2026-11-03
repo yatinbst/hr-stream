@@ -35,6 +35,10 @@ The bot needs permission to post in the private storage channel, and the user ac
 
 The dashboard is served at `/admin`. In a private chat with the bot, the configured administrator sends `/admin_token`; the bot returns a token derived internally from `BOT_TOKEN` and `ADMIN_ID`. This avoids another environment variable. Enter that token in the dashboard. Do not share it. The admin token is never logged or stored in `.env`.
 
+Course administration is available at `/admin/courses`; public published/free catalog browsing is at `/learn`. The manager supports course publishing/visibility, subject and chapter editing, drag ordering, existing Telegram-file linking, thumbnail selection, video/PDF preview, and safe hierarchy deletion. Deleting a course, subject, chapter, or content link preserves Telegram files by default; a separate confirmation is required to remove unreferenced Telegram messages. `/api/v1/cms/*` provides CRUD, ordering, role administration, user controls, usage/history, activity, and overview APIs. The configured administrator is the super admin; moderators receive hashed, revocable tokens and a fixed role permission set. Sensitive administrator changes and denied permission attempts are audited.
+
+In Telegram, `/courses` opens the published course catalog and `/continue` lists recent learning progress. Admin commands include `/course_new`, `/course_publish COURSE_ID`, `/subject_new COURSE_ID Name`, `/chapter_new SUBJECT_ID Name`, and `/content_new CHAPTER_ID FILE_ID Title`. Upload a file first, then link its ID; this reuses the existing Telegram message rather than copying the file again.
+
 Set **Public playback URL** in the dashboard to the deployed HTTPS origin. After each successful upload, the bot replies with an owner-scoped signed stream URL that expires after one hour. The default `http://localhost:8000` is for local testing only.
 
 Create an API key from the dashboard or `POST /api/v1/admin/api-keys`. Keys must be scoped to a Telegram `owner_id` or explicit `allowed_file_ids`; they can also have permissions, domain restrictions, request limits, and an expiration. Plaintext API keys are returned only at creation/regeneration and are stored as hashes.
@@ -49,6 +53,9 @@ Use the API key with `POST /api/v1/playback/{file_id}` to obtain a signed, expir
 - `POST /api/v1/playback/{file_id}`: API key with `stream` permission; creates a signed URL.
 - `POST /api/v1/admin/playback/{file_id}`: admin-only signed URL used by the built-in video player.
 - `/api/v1/admin/*`: dashboard metrics, files, users, upload history, and API-key management; requires the derived admin token in `X-Admin-Token`.
+- `/api/v1/cms/*`: role-protected course hierarchy, user/admin management, file linking, activity, and public-course endpoints. Only published public courses and free visible chapters/content are exposed without an admin token; restricted/premium access is checked in bot navigation and per-user access lists.
+
+CMS route groups include `/api/v1/cms/courses`, `/subjects`, `/chapters`, `/contents`, `/admins`, `/users`, `/files`, `/overview`, and `/activity`. Hierarchy delete endpoints accept `?delete_stored_files=true` only when the admin explicitly chooses to remove unreferenced Telegram files; the default is false.
 
 In `/admin`, use **Play** on any stored video to open the built-in player. It uses HTML5 controls for pause and byte-range seeking, offers playback speeds from 0.75× to 2×, and clears the signed stream URL when the dialog closes.
 
@@ -63,4 +70,4 @@ All non-secret tuning values (stream chunk size, concurrent streams, request lim
 
 ## Tests
 
-Run `pip install -r requirements.txt pytest` and `pytest`. Offline tests cover range behavior, API authentication, signing, and the admin page. Live Telegram upload/seek/concurrency and MongoDB integration checks require real credentials and a configured private channel/database.
+Run `pip install -r requirements.txt pytest` and `pytest`. Offline tests cover range behavior, API authentication, signing, CMS hierarchy CRUD, moderator permissions, file-preserving deletion, user visibility, and dashboard pages. Live Telegram upload/seek/concurrency and MongoDB integration checks require real credentials and a configured private channel/database.

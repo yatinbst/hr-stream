@@ -13,7 +13,7 @@ class FakeCollection:
     def __init__(self, records=None):
         self.records = records or []
 
-    async def find_one(self, query):
+    async def find_one(self, query, projection=None):
         for record in self.records:
             matched = True
             for name, value in query.items():
@@ -38,6 +38,45 @@ class FakeCollection:
     async def insert_one(self, record):
         self.records.append(record)
 
+    def find(self, query=None, projection=None):
+        return FakeCursor(self.records)
+
+    async def count_documents(self, query):
+        return sum(1 for _ in self.records)
+
+    def aggregate(self, pipeline):
+        return FakeCursor([])
+
+
+class FakeCursor:
+    def __init__(self, records):
+        self.records = list(records)
+
+    def sort(self, *args):
+        return self
+
+    def skip(self, amount):
+        self.records = self.records[amount:]
+        return self
+
+    def limit(self, amount):
+        self.records = self.records[:amount]
+        return self
+
+    async def to_list(self, length):
+        return self.records[:length]
+
+    def __aiter__(self):
+        self.position = 0
+        return self
+
+    async def __anext__(self):
+        if self.position >= len(self.records):
+            raise StopAsyncIteration
+        record = self.records[self.position]
+        self.position += 1
+        return record
+
 
 class FakeStorage:
     async def iter_file(self, record, offset, length, chunk_size):
@@ -47,6 +86,7 @@ class FakeStorage:
 def configured_app(key_record):
     app.state.database = type("Database", (), {})()
     app.state.database.api_keys = FakeCollection([key_record])
+    app.state.database.users = FakeCollection()
     app.state.database.files = FakeCollection([{
         "file_id": "file-1",
         "owner_id": 42,
@@ -60,6 +100,12 @@ def configured_app(key_record):
     app.state.database.usage_statistics = FakeCollection()
     app.state.database.streaming_sessions = FakeCollection()
     app.state.database.system_settings = FakeCollection()
+    app.state.database.contents = FakeCollection()
+    app.state.database.courses = FakeCollection()
+    app.state.database.subjects = FakeCollection()
+    app.state.database.chapters = FakeCollection()
+    app.state.database.activity_logs = FakeCollection()
+    app.state.database.upload_logs = FakeCollection()
     app.state.limiter = SlidingLimiter()
     app.state.metadata_cache = MetadataCache(15)
     app.state.stream_semaphore = asyncio.Semaphore(2)
@@ -141,6 +187,25 @@ def test_owner_signed_stream_url_works_and_is_owner_scoped():
     asyncio.run(run())
 
 
+def test_banned_user_loses_api_key_and_signed_stream_access():
+    async def run():
+        configured_app(make_key())
+        app.state.database.users = FakeCollection([{"telegram_user_id": 42, "banned": True}])
+        expires = int(datetime.now(timezone.utc).timestamp()) + 60
+        signed = create_owner_playback_url(
+            "file-1", 42, "http://test", expires, derive_playback_secret(settings.api_hash, settings.bot_token)
+        )
+        path, query = signed.removeprefix("http://test").split("?", 1)
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            api_key_response = await client.get("/api/v1/info/file-1", headers={"X-API-Key": "test-api-key"})
+            signed_response = await client.get(f"{path}?{query}")
+        assert api_key_response.status_code == 403
+        assert signed_response.status_code == 403
+
+    asyncio.run(run())
+
+
 def test_public_base_url_requires_https_outside_localhost():
     assert validate_public_base_url("https://stream.example.com/") == "https://stream.example.com"
     assert validate_public_base_url("http://localhost:8000") == "http://localhost:8000"
@@ -170,6 +235,33 @@ def test_admin_dashboard_page_is_served():
         assert "Public playback URL" in response.text
         assert 'id="video-player"' in response.text
         assert 'id="playback-speed"' in response.text
+        assert 'href="/admin/courses"' in response.text
+
+    asyncio.run(run())
+
+
+def test_course_manager_page_is_served():
+    async def run():
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            response = await client.get("/admin/courses")
+        assert response.status_code == 200
+        assert "Course manager" in response.text
+        assert 'id="content-form"' in response.text
+        assert 'id="subject-list"' in response.text
+
+    asyncio.run(run())
+
+
+def test_public_course_library_page_is_served():
+    async def run():
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            response = await client.get("/learn")
+        assert response.status_code == 200
+        assert "Browse courses" in response.text
+        assert 'id="catalog"' in response.text
+        assert 'id="video"' in response.text
 
     asyncio.run(run())
 
@@ -205,7 +297,8 @@ def test_telegram_command_menu_is_registered():
     request = asyncio.run(run())
     assert {command.command for command in request.commands} == {
         "start", "help", "upload", "mystorage", "search", "delete", "stats", "cancel",
-        "login", "logout", "admin_token",
+        "courses", "continue", "login", "logout", "admin_token", "course_new",
+        "course_publish", "subject_new", "chapter_new", "content_new",
     }
 
 
@@ -230,6 +323,25 @@ def test_admin_can_save_public_playback_origin():
         assert saved.json()["public_base_url"] == "https://stream.example.com"
         assert fetched.json()["public_base_url"] == "https://stream.example.com"
         assert rejected.status_code == 422
+
+    asyncio.run(run())
+
+
+def test_admin_dashboard_includes_cms_overview_metrics():
+    async def run():
+        configured_app(make_key())
+        headers = {"X-Admin-Token": derive_admin_token(settings.bot_token, settings.admin_id)}
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            response = await client.get("/api/v1/admin/dashboard", headers=headers)
+        result = response.json()
+        assert response.status_code == 200
+        assert result["courses"] == 0
+        assert result["subjects"] == 0
+        assert result["chapters"] == 0
+        assert result["videos"] == 0
+        assert result["active_users_30d"] == 0
+        assert result["recent_activity"] == []
 
     asyncio.run(run())
 

@@ -129,11 +129,15 @@
     </div>
   </header>
   <main>
-    <div class="topline"><div><div class="eyebrow">Operations / Overview</div><h1>Storage dashboard</h1></div><button class="button secondary" id="refresh" type="button">Refresh data</button></div>
+    <div class="topline"><div><div class="eyebrow">Operations / Overview</div><h1>Storage dashboard</h1></div><div class="actions"><a class="button" href="/admin/courses">Course manager</a><button class="button secondary" id="refresh" type="button">Refresh data</button></div></div>
     <p class="status" id="status" role="status">Connect with the admin token to load service data.</p>
     <section class="metrics" aria-label="Service metrics">
       <div class="metric"><div class="metric-label">Registered users</div><div class="metric-value" id="users-total">--</div></div>
+      <div class="metric"><div class="metric-label">Active users · 30d</div><div class="metric-value" id="active-users-total">--</div></div>
       <div class="metric"><div class="metric-label">Stored files</div><div class="metric-value" id="files-total">--</div></div>
+      <div class="metric"><div class="metric-label">Courses</div><div class="metric-value" id="courses-total">--</div></div>
+      <div class="metric"><div class="metric-label">Subjects / Chapters</div><div class="metric-value" id="hierarchy-total">--</div></div>
+      <div class="metric"><div class="metric-label">Videos / Documents</div><div class="metric-value" id="media-total">--</div></div>
       <div class="metric"><div class="metric-label">Telegram storage</div><div class="metric-value" id="storage-total">--</div></div>
       <div class="metric"><div class="metric-label">Bandwidth served</div><div class="metric-value" id="bandwidth-total">--</div></div>
       <div class="metric"><div class="metric-label">Active streams</div><div class="metric-value" id="streams-total">--</div></div>
@@ -155,7 +159,17 @@
         </section>
         <section class="section">
           <div class="section-head"><h2>Users</h2><span class="muted" id="users-count"></span></div>
-          <div class="table-wrap"><table><thead><tr><th>Telegram ID</th><th>Username</th><th>Created</th><th>Last seen</th></tr></thead><tbody id="users-body"><tr><td class="empty" colspan="4">Connect to load users.</td></tr></tbody></table></div>
+          <div class="section-body"><input id="user-search" type="search" placeholder="Search Telegram ID or username" aria-label="Search users"></div>
+          <div class="table-wrap"><table><thead><tr><th>Telegram ID</th><th>Username</th><th>Created / Last seen</th><th>State / Usage</th><th>Actions</th></tr></thead><tbody id="users-body"><tr><td class="empty" colspan="5">Connect to load users.</td></tr></tbody></table></div>
+        </section>
+        <section class="section">
+          <div class="section-head"><h2>Administrators</h2><span class="muted" id="admins-count"></span></div>
+          <div class="section-body"><form class="actions" id="admin-form"><input id="new-admin-id" type="number" min="1" placeholder="Telegram user ID" aria-label="New moderator Telegram ID" required><button class="button" type="submit">Add moderator</button></form></div>
+          <div class="table-wrap"><table><thead><tr><th>Telegram ID</th><th>Role</th><th>State</th><th>Action</th></tr></thead><tbody id="admins-body"><tr><td class="empty" colspan="4">Connect to load administrators.</td></tr></tbody></table></div>
+        </section>
+        <section class="section">
+          <div class="section-head"><h2>Recent activity</h2><span class="muted">Administrative audit</span></div>
+          <div class="table-wrap"><table><thead><tr><th>Actor</th><th>Role</th><th>Action</th><th>Resource</th><th>Outcome</th><th>Time</th></tr></thead><tbody id="activity-body"><tr><td class="empty" colspan="6">Connect to load activity.</td></tr></tbody></table></div>
         </section>
       </div>
       <aside class="stack">
@@ -271,18 +285,24 @@
     async function loadDashboard() {
       showStatus("Loading dashboard...");
       try {
-        const [stats, files, keys, uploads, users, settings] = await Promise.all([
+        const [stats, files, keys, uploads, users, settings, cmsStats, admins, activity] = await Promise.all([
           api("/api/v1/admin/dashboard"), api("/api/v1/admin/files"), api("/api/v1/admin/api-keys"),
-          api("/api/v1/admin/upload-history"), api("/api/v1/admin/users"), api("/api/v1/admin/settings")
+          api("/api/v1/admin/upload-history"), api("/api/v1/cms/users"), api("/api/v1/admin/settings"),
+          api("/api/v1/cms/overview"), api("/api/v1/cms/admins"), api("/api/v1/cms/activity")
         ]);
         document.querySelector("#users-total").textContent = number(stats.users);
+        document.querySelector("#active-users-total").textContent = number(cmsStats.active_users_30d);
         document.querySelector("#files-total").textContent = number(stats.files);
+        document.querySelector("#courses-total").textContent = number(cmsStats.courses);
+        document.querySelector("#hierarchy-total").textContent = `${number(cmsStats.subjects)} / ${number(cmsStats.chapters)}`;
+        document.querySelector("#media-total").textContent = `${number(cmsStats.videos)} / ${number(cmsStats.documents)}`;
         document.querySelector("#storage-total").textContent = bytes(stats.telegram_storage_bytes);
         document.querySelector("#bandwidth-total").textContent = bytes(stats.bandwidth_served_bytes);
         document.querySelector("#streams-total").textContent = number(stats.active_streams);
         document.querySelector("#requests-total").textContent = number(stats.api_requests);
         document.querySelector("#public-base-url").value = settings.public_base_url;
-        renderFiles(files.files || []); renderKeys(keys.api_keys || []); renderUploads(uploads.uploads || []); renderUsers(users.users || []);
+        renderFiles(files.files || []); renderKeys(keys.api_keys || []); renderUploads(uploads.uploads || []);
+        renderUsers(users.users || []); renderAdmins(admins.admins || []); renderActivity(activity.activity || cmsStats.recent_activity || []);
         document.querySelector("#connection").textContent = "Connected";
         showStatus(`Updated ${new Date().toLocaleTimeString()}`);
       } catch (error) {
@@ -331,9 +351,48 @@
     }
     function renderUsers(users) {
       const body = document.querySelector("#users-body"); document.querySelector("#users-count").textContent = `${users.length} shown`;
-      if (!users.length) return emptyRow(body, 4, "No registered users.");
+      if (!users.length) return emptyRow(body, 5, "No registered users.");
       body.replaceChildren();
-      for (const user of users) { const row = body.insertRow(); cell(row, String(user.telegram_user_id)); cell(row, user.username ? `@${user.username}` : "-"); cell(row, date(user.created_at)); cell(row, date(user.last_seen_at)); }
+      for (const user of users) {
+        const row = body.insertRow(); cell(row, String(user.telegram_user_id)); cell(row, user.username ? `@${user.username}` : "-");
+        cell(row, `${date(user.created_at)} · ${date(user.last_seen_at)}`);
+        cell(row, `${user.banned ? "Banned" : "Active"} · API ${user.api_access === false ? "off" : "on"} · cap ${user.max_upload_bytes ? bytes(user.max_upload_bytes) : "default"}`);
+        const action = cell(row, ""); const controls = document.createElement("div"); controls.className = "actions";
+        for (const [label, payload] of [
+          [user.banned ? "Unban" : "Ban", { banned: !user.banned }],
+          [user.api_access === false ? "Enable API" : "Disable API", { api_access: user.api_access === false }],
+        ]) {
+          const button = document.createElement("button"); button.className = "button secondary small"; button.textContent = label;
+          button.onclick = async () => { try { await api(`/api/v1/cms/users/${user.telegram_user_id}`, { method: "PATCH", body: JSON.stringify(payload) }); await loadDashboard(); } catch (error) { showStatus(error.message, true); } };
+          controls.append(button);
+        }
+        const limitButton = document.createElement("button"); limitButton.className = "button secondary small"; limitButton.textContent = "Set cap";
+        limitButton.onclick = async () => { const value = prompt("Maximum upload bytes (0 blocks uploads):", String(user.max_upload_bytes ?? "")); if (value === null) return; const limit = Number(value); if (!Number.isSafeInteger(limit) || limit < 0) return showStatus("Enter a non-negative integer byte limit.", true); try { await api(`/api/v1/cms/users/${user.telegram_user_id}`, { method: "PATCH", body: JSON.stringify({ max_upload_bytes: limit }) }); await loadDashboard(); } catch (error) { showStatus(error.message, true); } };
+        controls.append(limitButton); action.append(controls);
+      }
+    }
+    function renderAdmins(admins) {
+      const body = document.querySelector("#admins-body"); document.querySelector("#admins-count").textContent = `${admins.length} total`;
+      if (!admins.length) return emptyRow(body, 4, "No administrators.");
+      body.replaceChildren();
+      for (const admin of admins) {
+        const row = body.insertRow(); cell(row, String(admin.telegram_user_id)); cell(row, admin.role); cell(row, admin.active ? "Active" : "Revoked");
+        const action = cell(row, "");
+        if (admin.active && admin.role !== "super_admin") {
+          const button = document.createElement("button"); button.className = "button danger small"; button.textContent = "Remove";
+          button.onclick = async () => { if (!confirm(`Remove moderator ${admin.telegram_user_id}?`)) return; try { await api(`/api/v1/cms/admins/${admin.telegram_user_id}`, { method: "DELETE" }); await loadDashboard(); } catch (error) { showStatus(error.message, true); } };
+          action.append(button);
+        }
+      }
+    }
+    function renderActivity(entries) {
+      const body = document.querySelector("#activity-body");
+      if (!entries.length) return emptyRow(body, 6, "No recent administrative activity.");
+      body.replaceChildren();
+      for (const entry of entries.slice(0, 100)) {
+        const row = body.insertRow(); cell(row, String(entry.actor_id ?? "-")); cell(row, entry.actor_role); cell(row, entry.action);
+        cell(row, entry.resource); cell(row, entry.outcome || "allowed"); cell(row, date(entry.created_at));
+      }
     }
     function revealKey(key) {
       const box = document.querySelector("#key-reveal"); box.replaceChildren();
@@ -369,6 +428,17 @@
       };
       try { const result = await api("/api/v1/admin/api-keys", { method: "POST", body: JSON.stringify(payload) }); revealKey(result.key); await loadDashboard(); }
       catch (error) { showStatus(error.message, true); }
+    });
+    document.querySelector("#admin-form").addEventListener("submit", async event => {
+      event.preventDefault();
+      const telegram_user_id = Number(document.querySelector("#new-admin-id").value);
+      try { const result = await api("/api/v1/cms/admins", { method: "POST", body: JSON.stringify({ telegram_user_id, role: "moderator" }) }); revealKey(result.token); document.querySelector("#admin-form").reset(); await loadDashboard(); }
+      catch (error) { showStatus(error.message, true); }
+    });
+    let userSearchTimer;
+    document.querySelector("#user-search").addEventListener("input", event => {
+      clearTimeout(userSearchTimer);
+      userSearchTimer = setTimeout(async () => { try { const result = await api(`/api/v1/cms/users?q=${encodeURIComponent(event.target.value)}`); renderUsers(result.users || []); } catch (error) { showStatus(error.message, true); } }, 250);
     });
     if (sessionStorage.getItem("hr-admin-token")) { document.querySelector("#logout").classList.remove("hidden"); loadDashboard(); }
   </script>
