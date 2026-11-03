@@ -30,6 +30,9 @@
     .button:disabled { opacity:.5; cursor:not-allowed; }
     .status { min-height:20px; color:var(--muted); }
     .status.error { color:var(--coral); }
+    .breadcrumbs { display:flex; align-items:center; gap:7px; flex-wrap:wrap; margin:0 0 14px; color:var(--muted); font-size:12px; }
+    .breadcrumbs button { padding:0; border:0; background:transparent; color:var(--teal-dark); text-decoration:underline; text-underline-offset:2px; }
+    .breadcrumbs [aria-current="page"] { color:var(--ink); font-weight:650; }
     .workspace { display:grid; grid-template-columns:minmax(220px,.8fr) minmax(0,3fr); gap:18px; align-items:start; }
     .panel { background:var(--white); border:1px solid var(--line); }
     .panel-head { min-height:50px; display:flex; justify-content:space-between; align-items:center; gap:12px; padding:10px 14px; border-bottom:1px solid var(--line); }
@@ -76,10 +79,11 @@
   <main>
     <div class="top"><div><div class="eyebrow">Learning / Catalog</div><h1>Course manager</h1></div><div class="toolbar"><button class="button secondary" id="reload" type="button">Refresh</button><button class="button" id="new-course" type="button">New course</button></div></div>
     <p class="status" id="status" role="status">Loading courses...</p>
+    <nav class="breadcrumbs" id="breadcrumbs" aria-label="Course hierarchy"><span>Select or create a course</span></nav>
     <div class="workspace">
       <section class="panel"><div class="panel-head"><h2>Courses</h2><span class="muted" id="course-count"></span></div><div class="panel-body"><input class="course-search" id="course-search" type="search" placeholder="Search courses" aria-label="Search courses"><ul class="course-list" id="course-list"></ul></div></section>
       <section class="manager">
-        <section class="panel"><div class="panel-head"><h2 id="course-heading">Course details</h2><div class="small-actions"><button class="button secondary" id="save-course" type="button">Save course</button><button class="button secondary" id="publish-course" type="button" disabled>Publish</button><button class="button danger" id="delete-course" type="button" disabled>Delete</button></div></div>
+        <section class="panel"><div class="panel-head"><h2 id="course-heading">Course details</h2><div class="small-actions"><button class="button secondary" id="publish-course" type="button" disabled>Publish</button><button class="button danger" id="delete-course" type="button" disabled>Delete</button></div></div>
           <div class="panel-body"><form class="course-fields" id="course-form">
             <div class="field"><label for="course-name">Name</label><input id="course-name" required maxlength="160"></div>
             <div class="field"><label for="course-category">Category</label><input id="course-category" maxlength="100"></div>
@@ -89,6 +93,7 @@
             <div class="field"><label for="course-users">Allowed Telegram IDs</label><input id="course-users" placeholder="Comma-separated IDs"></div>
             <div class="field span-3"><label for="course-thumbnail">Thumbnail from Telegram storage</label><select id="course-thumbnail"><option value="">No thumbnail</option></select></div>
             <div class="field span-3"><label for="course-description">Description</label><textarea id="course-description" maxlength="5000"></textarea></div>
+            <div class="small-actions span-3"><button class="button secondary" id="save-course" type="submit">Save course</button></div>
           </form></div>
         </section>
         <div class="hierarchy">
@@ -147,6 +152,19 @@
         });
       }
     }
+    function renderBreadcrumbs() {
+      const nav = document.querySelector("#breadcrumbs"); nav.replaceChildren();
+      const addCrumb = (label, action, current = false) => {
+        if (nav.childNodes.length) { const separator = document.createElement("span"); separator.textContent = "/"; nav.append(separator); }
+        const crumb = action ? document.createElement("button") : document.createElement("span");
+        crumb.textContent = label; if (action) crumb.onclick = action; if (current) crumb.setAttribute("aria-current", "page"); nav.append(crumb);
+      };
+      if (!state.course) { addCrumb("Select or create a course", null, true); return; }
+      addCrumb(state.course.name, () => selectCourse(state.course.course_id), !state.subject);
+      if (state.subject) addCrumb(state.subject.name, () => selectSubject(state.subject), !state.chapter);
+      if (state.chapter) addCrumb(state.chapter.name, () => selectChapter(state.chapter), !state.content);
+      if (state.content) addCrumb(state.content.title, null, true);
+    }
     function renderSortable(listId, records, idField, selectedId, onSelect, reorder) {
       const list = document.querySelector(listId); list.replaceChildren();
       for (const record of records) {
@@ -167,10 +185,26 @@
         list.append(item);
       }
     }
-    async function selectCourse(courseId) {
+    async function selectCourse(courseId, selection = {}) {
       const result = await api(`/api/v1/cms/courses/${courseId}`); state.course = result.course; state.subjects = result.subjects; state.chapters = result.chapters; state.contents = result.contents; state.subject = null; state.chapter = null; state.content = null;
+      for (const id of ["subject-form", "chapter-form", "content-form"]) document.querySelector(`#${id}`).reset();
+      for (const id of ["new-chapter", "new-content", "delete-subject", "delete-chapter", "delete-content", "preview-content"]) document.querySelector(`#${id}`).disabled = true;
+      document.querySelector("#preview").replaceChildren();
       fillCourse(); renderCourses(); renderSubjects(); renderChapters(); renderContents();
       document.querySelector("#new-subject").disabled = false; document.querySelector("#delete-course").disabled = false; document.querySelector("#publish-course").disabled = false;
+      renderBreadcrumbs();
+      if (selection.subjectId) {
+        const subject = state.subjects.find(item => item.subject_id === selection.subjectId);
+        if (subject) selectSubject(subject);
+      }
+      if (selection.chapterId && state.subject) {
+        const chapter = state.chapters.find(item => item.chapter_id === selection.chapterId);
+        if (chapter) selectChapter(chapter);
+      }
+      if (selection.contentId && state.chapter) {
+        const content = state.contents.find(item => item.content_id === selection.contentId);
+        if (content) selectContent(content);
+      }
     }
     function fillCourse() {
       if (!state.course) return;
@@ -194,18 +228,24 @@
     }
     function selectSubject(subject) {
       state.subject = subject; state.chapter = null; state.content = null; renderSubjects(); renderChapters(); renderContents();
+      document.querySelector("#chapter-form").reset(); document.querySelector("#content-form").reset(); document.querySelector("#preview").replaceChildren();
       document.querySelector("#subject-name").value = subject.name; document.querySelector("#subject-description").value = subject.description || "";
       document.querySelector("#subject-visibility").value = subject.visibility; document.querySelector("#subject-announcement").value = subject.announcement || "";
       document.querySelector("#subject-thumbnail").value = subject.thumbnail_file_id || "";
       document.querySelector("#new-chapter").disabled = false; document.querySelector("#delete-subject").disabled = false;
+      document.querySelector("#new-content").disabled = true; document.querySelector("#delete-chapter").disabled = true; document.querySelector("#delete-content").disabled = true; document.querySelector("#preview-content").disabled = true;
+      renderBreadcrumbs();
     }
     function selectChapter(chapter) {
       state.chapter = chapter; state.content = null; renderChapters(); renderContents();
+      document.querySelector("#content-form").reset(); document.querySelector("#preview").replaceChildren();
       document.querySelector("#chapter-name").value = chapter.name; document.querySelector("#chapter-description").value = chapter.description || "";
       document.querySelector("#chapter-users").value = (chapter.allowed_user_ids || []).join(", ");
       document.querySelector("#chapter-thumbnail").value = chapter.thumbnail_file_id || "";
       document.querySelector("#chapter-visible").checked = chapter.visible; document.querySelector("#chapter-free").checked = chapter.is_free;
       document.querySelector("#new-content").disabled = false; document.querySelector("#delete-chapter").disabled = false;
+      document.querySelector("#delete-content").disabled = true; document.querySelector("#preview-content").disabled = true;
+      renderBreadcrumbs();
     }
     function selectContent(content) {
       state.content = content; renderContents();
@@ -214,37 +254,39 @@
       document.querySelector("#content-description").value = content.description || "";
       document.querySelector("#content-free").checked = content.is_free; document.querySelector("#content-enabled").checked = content.enabled;
       document.querySelector("#delete-content").disabled = false; document.querySelector("#preview-content").disabled = false;
+      renderBreadcrumbs();
     }
-    document.querySelector("#new-course").onclick = () => { state.course = null; state.subjects = []; state.chapters = []; state.contents = []; renderCourses(); renderSubjects(); renderChapters(); renderContents(); document.querySelector("#course-form").reset(); document.querySelector("#course-language").value = "English"; document.querySelector("#course-heading").textContent = "New course"; document.querySelector("#delete-course").disabled = true; document.querySelector("#publish-course").disabled = true; document.querySelector("#new-subject").disabled = true; };
-    document.querySelector("#save-course").onclick = async () => {
+    document.querySelector("#new-course").onclick = () => { state.course = null; state.subject = null; state.chapter = null; state.content = null; state.subjects = []; state.chapters = []; state.contents = []; renderCourses(); renderSubjects(); renderChapters(); renderContents(); document.querySelector("#course-form").reset(); document.querySelector("#subject-form").reset(); document.querySelector("#chapter-form").reset(); document.querySelector("#content-form").reset(); document.querySelector("#course-language").value = "English"; document.querySelector("#course-heading").textContent = "New course"; document.querySelector("#delete-course").disabled = true; document.querySelector("#publish-course").disabled = true; document.querySelector("#new-subject").disabled = true; for (const id of ["new-chapter", "new-content", "delete-subject", "delete-chapter", "delete-content", "preview-content"]) document.querySelector(`#${id}`).disabled = true; document.querySelector("#preview").replaceChildren(); renderBreadcrumbs(); };
+    document.querySelector("#course-form").onsubmit = async event => {
+      event.preventDefault();
       const payload = { name: document.querySelector("#course-name").value, description: document.querySelector("#course-description").value, category: document.querySelector("#course-category").value, language: document.querySelector("#course-language").value, status: document.querySelector("#course-status").value, visibility: document.querySelector("#course-visibility").value, allowed_user_ids: idsValue(document.querySelector("#course-users").value), thumbnail_file_id: document.querySelector("#course-thumbnail").value || null };
       try { const result = state.course ? await api(`/api/v1/cms/courses/${state.course.course_id}`, { method: "PATCH", body: JSON.stringify(payload) }) : await api("/api/v1/cms/courses", { method: "POST", body: JSON.stringify(payload) }); await loadCourses(); await selectCourse(result.course.course_id); setStatus("Course saved."); } catch (error) { setStatus(error.message, true); }
     };
-    document.querySelector("#publish-course").onclick = async () => { if (!state.course) return; document.querySelector("#course-status").value = "published"; document.querySelector("#save-course").click(); };
+    document.querySelector("#publish-course").onclick = async () => { if (!state.course) return; document.querySelector("#course-status").value = "published"; document.querySelector("#course-form").requestSubmit(); };
     document.querySelector("#delete-course").onclick = async () => {
       if (!state.course || !confirm("Delete this course hierarchy? Telegram files will be kept by default.")) return;
       const deleteFiles = confirm("Also delete Telegram files that are no longer linked to any other content?");
       try { await api(`/api/v1/cms/courses/${state.course.course_id}?delete_stored_files=${deleteFiles}`, { method: "DELETE" }); state.course = null; await loadCourses(); document.querySelector("#new-course").click(); setStatus(deleteFiles ? "Course deleted; unshared Telegram files were removed." : "Course deleted; Telegram files were preserved."); }
       catch (error) { setStatus(error.message, true); }
     };
-    document.querySelector("#new-subject").onclick = () => { state.subject = null; document.querySelector("#subject-form").reset(); document.querySelector("#delete-subject").disabled = true; };
-    document.querySelector("#subject-form").onsubmit = async event => { event.preventDefault(); if (!state.course) return; const payload = { name: document.querySelector("#subject-name").value, description: document.querySelector("#subject-description").value, visibility: document.querySelector("#subject-visibility").value, announcement: document.querySelector("#subject-announcement").value, thumbnail_file_id: document.querySelector("#subject-thumbnail").value || null }; try { if (state.subject) await api(`/api/v1/cms/subjects/${state.subject.subject_id}`, { method: "PATCH", body: JSON.stringify(payload) }); else await api(`/api/v1/cms/courses/${state.course.course_id}/subjects`, { method: "POST", body: JSON.stringify(payload) }); await selectCourse(state.course.course_id); } catch (error) { setStatus(error.message, true); } };
+    document.querySelector("#new-subject").onclick = () => { state.subject = null; state.chapter = null; state.content = null; document.querySelector("#subject-form").reset(); document.querySelector("#chapter-form").reset(); document.querySelector("#content-form").reset(); document.querySelector("#delete-subject").disabled = true; document.querySelector("#new-content").disabled = true; document.querySelector("#delete-chapter").disabled = true; document.querySelector("#delete-content").disabled = true; document.querySelector("#preview-content").disabled = true; renderSubjects(); renderChapters(); renderContents(); renderBreadcrumbs(); };
+    document.querySelector("#subject-form").onsubmit = async event => { event.preventDefault(); if (!state.course) return; const courseId = state.course.course_id; const payload = { name: document.querySelector("#subject-name").value, description: document.querySelector("#subject-description").value, visibility: document.querySelector("#subject-visibility").value, announcement: document.querySelector("#subject-announcement").value, thumbnail_file_id: document.querySelector("#subject-thumbnail").value || null }; try { const result = state.subject ? await api(`/api/v1/cms/subjects/${state.subject.subject_id}`, { method: "PATCH", body: JSON.stringify(payload) }) : await api(`/api/v1/cms/courses/${courseId}/subjects`, { method: "POST", body: JSON.stringify(payload) }); await selectCourse(courseId, { subjectId: result.subject.subject_id }); } catch (error) { setStatus(error.message, true); } };
     document.querySelector("#delete-subject").onclick = async () => {
       if (!state.subject || !confirm("Delete subject and its hierarchy? Telegram files will be kept by default.")) return;
       const deleteFiles = confirm("Also delete Telegram files that are no longer linked to any other content?");
       try { await api(`/api/v1/cms/subjects/${state.subject.subject_id}?delete_stored_files=${deleteFiles}`, { method: "DELETE" }); await selectCourse(state.course.course_id); }
       catch (error) { setStatus(error.message, true); }
     };
-    document.querySelector("#new-chapter").onclick = () => { state.chapter = null; document.querySelector("#chapter-form").reset(); document.querySelector("#chapter-visible").checked = true; document.querySelector("#chapter-free").checked = true; document.querySelector("#delete-chapter").disabled = true; };
-    document.querySelector("#chapter-form").onsubmit = async event => { event.preventDefault(); if (!state.subject) return; const payload = { name: document.querySelector("#chapter-name").value, description: document.querySelector("#chapter-description").value, allowed_user_ids: idsValue(document.querySelector("#chapter-users").value), visible: document.querySelector("#chapter-visible").checked, is_free: document.querySelector("#chapter-free").checked, thumbnail_file_id: document.querySelector("#chapter-thumbnail").value || null }; try { if (state.chapter) await api(`/api/v1/cms/chapters/${state.chapter.chapter_id}`, { method: "PATCH", body: JSON.stringify(payload) }); else await api(`/api/v1/cms/subjects/${state.subject.subject_id}/chapters`, { method: "POST", body: JSON.stringify(payload) }); await selectCourse(state.course.course_id); } catch (error) { setStatus(error.message, true); } };
+    document.querySelector("#new-chapter").onclick = () => { state.chapter = null; state.content = null; document.querySelector("#chapter-form").reset(); document.querySelector("#content-form").reset(); document.querySelector("#chapter-visible").checked = true; document.querySelector("#chapter-free").checked = true; document.querySelector("#delete-chapter").disabled = true; document.querySelector("#new-content").disabled = true; document.querySelector("#delete-content").disabled = true; document.querySelector("#preview-content").disabled = true; renderChapters(); renderContents(); renderBreadcrumbs(); };
+    document.querySelector("#chapter-form").onsubmit = async event => { event.preventDefault(); if (!state.subject) return; const courseId = state.course.course_id; const subjectId = state.subject.subject_id; const payload = { name: document.querySelector("#chapter-name").value, description: document.querySelector("#chapter-description").value, allowed_user_ids: idsValue(document.querySelector("#chapter-users").value), visible: document.querySelector("#chapter-visible").checked, is_free: document.querySelector("#chapter-free").checked, thumbnail_file_id: document.querySelector("#chapter-thumbnail").value || null }; try { const result = state.chapter ? await api(`/api/v1/cms/chapters/${state.chapter.chapter_id}`, { method: "PATCH", body: JSON.stringify(payload) }) : await api(`/api/v1/cms/subjects/${subjectId}/chapters`, { method: "POST", body: JSON.stringify(payload) }); await selectCourse(courseId, { subjectId, chapterId: result.chapter.chapter_id }); } catch (error) { setStatus(error.message, true); } };
     document.querySelector("#delete-chapter").onclick = async () => {
       if (!state.chapter || !confirm("Delete chapter and its content links? Telegram files will be kept by default.")) return;
       const deleteFiles = confirm("Also delete Telegram files that are no longer linked to any other content?");
       try { await api(`/api/v1/cms/chapters/${state.chapter.chapter_id}?delete_stored_files=${deleteFiles}`, { method: "DELETE" }); await selectCourse(state.course.course_id); }
       catch (error) { setStatus(error.message, true); }
     };
-    document.querySelector("#new-content").onclick = () => { state.content = null; document.querySelector("#content-form").reset(); document.querySelector("#content-free").checked = true; document.querySelector("#content-enabled").checked = true; document.querySelector("#delete-content").disabled = true; document.querySelector("#preview-content").disabled = true; document.querySelector("#preview").replaceChildren(); };
-    document.querySelector("#content-form").onsubmit = async event => { event.preventDefault(); if (!state.chapter) return; const payload = { title: document.querySelector("#content-title").value, kind: document.querySelector("#content-kind").value, file_id: document.querySelector("#content-file").value || null, external_url: document.querySelector("#content-external").value || null, description: document.querySelector("#content-description").value, is_free: document.querySelector("#content-free").checked, enabled: document.querySelector("#content-enabled").checked }; try { if (state.content) await api(`/api/v1/cms/contents/${state.content.content_id}`, { method: "PATCH", body: JSON.stringify(payload) }); else await api(`/api/v1/cms/chapters/${state.chapter.chapter_id}/contents`, { method: "POST", body: JSON.stringify(payload) }); await selectCourse(state.course.course_id); } catch (error) { setStatus(error.message, true); } };
+    document.querySelector("#new-content").onclick = () => { state.content = null; document.querySelector("#content-form").reset(); document.querySelector("#content-free").checked = true; document.querySelector("#content-enabled").checked = true; document.querySelector("#delete-content").disabled = true; document.querySelector("#preview-content").disabled = true; document.querySelector("#preview").replaceChildren(); renderContents(); renderBreadcrumbs(); };
+    document.querySelector("#content-form").onsubmit = async event => { event.preventDefault(); if (!state.chapter) return; const courseId = state.course.course_id; const subjectId = state.subject.subject_id; const chapterId = state.chapter.chapter_id; const payload = { title: document.querySelector("#content-title").value, kind: document.querySelector("#content-kind").value, file_id: document.querySelector("#content-file").value || null, external_url: document.querySelector("#content-external").value || null, description: document.querySelector("#content-description").value, is_free: document.querySelector("#content-free").checked, enabled: document.querySelector("#content-enabled").checked }; try { const result = state.content ? await api(`/api/v1/cms/contents/${state.content.content_id}`, { method: "PATCH", body: JSON.stringify(payload) }) : await api(`/api/v1/cms/chapters/${chapterId}/contents`, { method: "POST", body: JSON.stringify(payload) }); await selectCourse(courseId, { subjectId, chapterId, contentId: result.content.content_id }); } catch (error) { setStatus(error.message, true); } };
     document.querySelector("#delete-content").onclick = async () => { if (!state.content || !confirm("Remove this chapter link? The Telegram file will remain stored.")) return; try { await api(`/api/v1/cms/contents/${state.content.content_id}`, { method: "DELETE" }); await selectCourse(state.course.course_id); } catch (error) { setStatus(error.message, true); } };
     document.querySelector("#preview-content").onclick = async () => { if (!state.content) return; const preview = document.querySelector("#preview"); preview.replaceChildren(); try { if (state.content.external_url) { const link = document.createElement("a"); link.href = state.content.external_url; link.target = "_blank"; link.rel = "noopener noreferrer"; link.textContent = "Open authorized external lecture"; preview.append(link); return; } const result = await api(`/api/v1/admin/playback/${state.content.file_id}`, { method: "POST" }); if (state.content.kind === "video") { const video = document.createElement("video"); video.controls = true; video.playsInline = true; video.preload = "metadata"; video.src = result.url; preview.append(video); } else if (state.content.kind === "pdf") { const frame = document.createElement("iframe"); frame.title = state.content.title; frame.src = result.url; preview.append(frame); } else { const link = document.createElement("a"); link.href = result.url; link.target = "_blank"; link.rel = "noopener noreferrer"; link.textContent = "Open stored content"; preview.append(link); } } catch (error) { setStatus(error.message, true); } };
     document.querySelector("#course-search").addEventListener("input", () => { clearTimeout(window.courseSearchTimer); window.courseSearchTimer = setTimeout(() => loadCourses().catch(error => setStatus(error.message, true)), 250); });

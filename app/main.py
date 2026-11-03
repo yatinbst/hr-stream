@@ -429,8 +429,6 @@ async def configure_bot_commands(client: TelegramClient) -> None:
         types.BotCommand(command="course_new", description="Admin: create a draft course"),
         types.BotCommand(command="course_publish", description="Admin: publish a course ID"),
         types.BotCommand(command="subject_new", description="Admin: add a subject to a course"),
-        types.BotCommand(command="chapter_new", description="Admin: add a chapter to a subject"),
-        types.BotCommand(command="content_new", description="Admin: link a Telegram file to a chapter"),
     ]
     await client(
         functions.bots.SetBotCommandsRequest(
@@ -785,7 +783,7 @@ def register_bot_handlers(application: FastAPI) -> None:
 
     @client.on(events.NewMessage(pattern=r"^/help(?:@\w+)?$", incoming=True))
     async def help_handler(event):
-        await event.reply("Commands: /upload, /mystorage, /search query, /delete FILE_ID, /stats, /cancel, /courses, /continue, /help. Admin: /login, /logout, /admin_token, /course_new, /course_publish, /subject_new, /chapter_new, /content_new.")
+        await event.reply("Commands: /upload, /mystorage, /search query, /delete FILE_ID, /stats, /cancel, /courses, /continue, /help. Admin: /login, /logout, /admin_token, /course_new, /course_publish, /subject_new.")
 
     @client.on(events.NewMessage(pattern=r"^/login(?:@\w+)?$", incoming=True))
     async def mtproto_login_handler(event):
