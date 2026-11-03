@@ -5,7 +5,7 @@ from datetime import datetime, timedelta, timezone
 import httpx
 import pytest
 
-from app.main import START_COMMAND_PATTERN, MetadataCache, SlidingLimiter, app, configure_bot_commands, settings, upload_confirmation, validate_public_base_url
+from app.main import START_COMMAND_PATTERN, MetadataCache, SlidingLimiter, app, configure_bot_commands, settings, upload_confirmation, user_can_upload, validate_public_base_url
 from app.security import create_owner_playback_url, derive_admin_token, derive_playback_secret, hash_api_key
 
 
@@ -128,6 +128,14 @@ def make_key(**overrides):
     }
     record.update(overrides)
     return record
+
+
+def test_upload_access_is_explicit_and_never_grants_banned_users():
+    assert user_can_upload({"upload_authorized": True}, 7, 42)
+    assert not user_can_upload({"upload_authorized": False}, 7, 42)
+    assert not user_can_upload(None, 7, 42)
+    assert user_can_upload(None, 42, 42)
+    assert not user_can_upload({"upload_authorized": True, "banned": True}, 7, 42)
 
 
 def test_range_stream_returns_partial_content_and_headers():
@@ -297,8 +305,7 @@ def test_telegram_command_menu_is_registered():
     request = asyncio.run(run())
     assert {command.command for command in request.commands} == {
         "start", "help", "upload", "mystorage", "search", "delete", "stats", "cancel",
-        "courses", "continue", "login", "logout", "admin_token", "course_new",
-        "course_publish", "subject_new", "chapter_new", "content_new",
+        "courses", "continue", "update",
     }
 
 

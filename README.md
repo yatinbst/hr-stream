@@ -35,9 +35,15 @@ The bot needs permission to post in the private storage channel, and the user ac
 
 The dashboard is served at `/admin`. In a private chat with the bot, the configured administrator sends `/admin_token`; the bot returns a token derived internally from `BOT_TOKEN` and `ADMIN_ID`. This avoids another environment variable. Enter that token in the dashboard. Do not share it. The admin token is never logged or stored in `.env`.
 
-Course administration is available at `/admin/courses`; public published/free catalog browsing is at `/learn`. The manager supports course publishing/visibility, subject and chapter editing, drag ordering, existing Telegram-file linking, thumbnail selection, video/PDF preview, and safe hierarchy deletion. Deleting a course, subject, chapter, or content link preserves Telegram files by default; a separate confirmation is required to remove unreferenced Telegram messages. `/api/v1/cms/*` provides CRUD, ordering, role administration, user controls, usage/history, activity, and overview APIs. The configured administrator is the super admin; moderators receive hashed, revocable tokens and a fixed role permission set. Sensitive administrator changes and denied permission attempts are audited.
+Course administration is available at `/admin/courses`; public published/free catalog browsing is at `/learn`. The manager supports course publishing/visibility, subject and chapter editing, drag ordering, existing Telegram-file linking, thumbnail selection, video/PDF preview, and safe hierarchy deletion. Deleting a course, subject, chapter, or content link preserves Telegram files by default; a separate confirmation is required to remove unreferenced Telegram messages. In the storage dashboard, the administrator can explicitly allow or revoke Telegram upload access per user; this does not grant admin permissions. `/api/v1/cms/*` provides CRUD, ordering, role administration, user controls, usage/history, activity, and overview APIs. The configured administrator is the super admin; moderators receive hashed, revocable tokens and a fixed role permission set. Sensitive administrator changes and denied permission attempts are audited.
 
 In Telegram, `/courses` opens the published course catalog and `/continue` lists recent learning progress. Admin commands include `/course_new`, `/course_publish COURSE_ID`, and `/subject_new COURSE_ID Name`. Add chapters and link course content from the web course manager at `/admin/courses`.
+
+## Topic Archive
+
+The bot processes pending group or channel history when an administrator runs `/update` in that chat. A text-only message starts a topic; supported videos, PDFs, and other documents are attached to the current topic, with captions and Telegram message IDs saved. Media before the first topic is stored under `Untitled / General`. Each chat has an independent cursor, and processed message IDs prevent duplicate items on later updates. The Telethon `NewMessage` handler receives both group messages and channel posts; `/update` responses are posted as new messages so they work in broadcast channels too.
+
+Add the bot as an administrator in each group or channel so it can read chat history. In channels, Telegram must expose the posting administrator's identity for the admin check; channel posts sent as the channel itself cannot be verified as an individual admin. The SQLite database defaults to `~/.hr-stream/topic_archive.sqlite3`; set `TOPIC_ARCHIVE_PATH` to a persistent location when the host filesystem is ephemeral. Media records store Bot API-compatible `file_id` values.
 
 Set **Public playback URL** in the dashboard to the deployed HTTPS origin. After each successful upload, the bot replies with an owner-scoped signed stream URL that expires after one hour. The default `http://localhost:8000` is for local testing only.
 
@@ -62,6 +68,7 @@ In `/admin`, use **Play** on any stored video to open the built-in player. It us
 ## Deployment
 
 - Docker: build with `docker build -t hr-stream .`; provide the six variables as runtime secrets, never bake them into the image. The container runs as a non-root user; mount persistent storage at `/home/app/.hr-stream`.
+- Koyeb: the service has no persistent session volume by default. After logging in locally with `python -m app.auth_setup login`, run `python -m app.auth_setup export` and set its output as the secret environment variable `TELEGRAM_USER_SESSION`. Never commit or log this session string.
 - Render: `render.yaml` declares the six variables and a session disk. Set their values in the Render dashboard and provision MongoDB separately.
 - Koyeb: use `koyeb.yaml` and `Dockerfile`, set the six values in the Koyeb dashboard, provision MongoDB, and attach persistent storage at `/home/app/.hr-stream`.
 - VPS: keep `~/.hr-stream` on persistent storage, run behind HTTPS, and supervise `uvicorn app.main:app --host 0.0.0.0 --port 8000`.

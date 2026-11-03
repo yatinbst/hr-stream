@@ -70,6 +70,7 @@ class AdminCreateInput(BaseModel):
 class UserPatchInput(BaseModel):
     banned: bool | None = None
     api_access: bool | None = None
+    upload_authorized: bool | None = None
     max_upload_bytes: int | None = Field(default=None, ge=0)
 
 

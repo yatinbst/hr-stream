@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 
 from telethon import TelegramClient
+from telethon.sessions import StringSession
 
 from app.config import get_settings
 
@@ -26,6 +27,19 @@ async def setup_session(action: str) -> None:
             print("Telegram user session logged out and local session file removed.")
             return
 
+        if action == "export":
+            await client.connect()
+            if not await client.is_user_authorized():
+                raise RuntimeError("Telegram user session is not authorized")
+            account = await client.get_me()
+            if not account or account.id != settings.admin_id:
+                raise RuntimeError("The logged-in Telegram account does not match ADMIN_ID")
+            session_string = StringSession.save(client.session)
+            if not session_string:
+                raise RuntimeError("Telegram did not provide an exportable user session")
+            print(session_string)
+            return
+
         await client.start()
         if not await client.is_user_authorized():
             raise RuntimeError("Telegram did not authorize this session")
@@ -42,7 +56,7 @@ async def setup_session(action: str) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Manage the Telegram MTProto user session")
-    parser.add_argument("action", nargs="?", choices=("login", "logout"), default="login")
+    parser.add_argument("action", nargs="?", choices=("login", "logout", "export"), default="login")
     args = parser.parse_args()
     asyncio.run(setup_session(args.action))
 

@@ -33,12 +33,21 @@ def test_loads_only_requested_names_and_accepts_negative_channel_id(monkeypatch)
 
 def test_settings_repr_does_not_expose_credentials(monkeypatch):
     set_valid_environment(monkeypatch)
+    monkeypatch.setenv("TELEGRAM_USER_SESSION", "private-session-string")
 
     representation = repr(Settings.from_environment())
 
     assert "telegram-api-hash" not in representation
     assert "12345:bot-token" not in representation
     assert "mongodb://localhost:27017/hr_stream" not in representation
+    assert "private-session-string" not in representation
+
+
+def test_loads_optional_hosted_telegram_session(monkeypatch):
+    set_valid_environment(monkeypatch)
+    monkeypatch.setenv("TELEGRAM_USER_SESSION", "hosted-session-string")
+
+    assert Settings.from_environment().telegram_user_session == "hosted-session-string"
 
 
 def test_missing_values_report_required_environment_names():

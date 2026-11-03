@@ -356,10 +356,11 @@
       for (const user of users) {
         const row = body.insertRow(); cell(row, String(user.telegram_user_id)); cell(row, user.username ? `@${user.username}` : "-");
         cell(row, `${date(user.created_at)} · ${date(user.last_seen_at)}`);
-        cell(row, `${user.banned ? "Banned" : "Active"} · API ${user.api_access === false ? "off" : "on"} · cap ${user.max_upload_bytes ? bytes(user.max_upload_bytes) : "default"}`);
+        cell(row, `${user.banned ? "Banned" : "Active"} · Upload ${user.upload_authorized ? "allowed" : "off"} · API ${user.api_access === false ? "off" : "on"} · cap ${user.max_upload_bytes ? bytes(user.max_upload_bytes) : "default"}`);
         const action = cell(row, ""); const controls = document.createElement("div"); controls.className = "actions";
         for (const [label, payload] of [
           [user.banned ? "Unban" : "Ban", { banned: !user.banned }],
+          [user.upload_authorized ? "Revoke uploads" : "Allow uploads", { upload_authorized: !user.upload_authorized }],
           [user.api_access === false ? "Enable API" : "Disable API", { api_access: user.api_access === false }],
         ]) {
           const button = document.createElement("button"); button.className = "button secondary small"; button.textContent = label;

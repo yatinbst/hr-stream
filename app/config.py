@@ -28,6 +28,7 @@ class Settings:
     admin_id: int
     mongo_db_url: str = field(repr=False)
     storage_channel_id: int
+    telegram_user_session: str = field(default="", repr=False)
 
     @classmethod
     def from_environment(cls) -> "Settings":
@@ -39,6 +40,7 @@ class Settings:
             admin_id=_integer_setting("ADMIN_ID"),
             mongo_db_url=os.getenv("MONGO_DB_URL", "").strip(),
             storage_channel_id=_integer_setting("STORAGE_CHANNEL_ID"),
+            telegram_user_session=os.getenv("TELEGRAM_USER_SESSION", "").strip(),
         )
 
     def validate_runtime(self) -> None:

@@ -15,6 +15,7 @@ from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, StreamingResponse
 from pydantic import BaseModel, Field
 from telethon import TelegramClient, events, functions, types
+from telethon.sessions import StringSession
 
 from app.admin_auth import require_admin
 from app.cms import admin_router as cms_admin_router, public_router as cms_public_router
@@ -41,8 +42,15 @@ from app.security import (
     verify_playback,
 )
 from app.telegram_storage import TelegramStorage
+from app.topic_archive import register_topic_archive_handlers
 
 settings = get_settings()
+
+
+def user_can_upload(user_record: dict | None, user_id: int, admin_id: int) -> bool:
+    if user_record and user_record.get("banned"):
+        return False
+    return user_id == admin_id or bool(user_record and user_record.get("upload_authorized"))
 
 
 class StructuredFormatter(logging.Formatter):
@@ -360,7 +368,8 @@ async def lifespan(app: FastAPI):
         }},
         upsert=True,
     )
-    user_client = TelegramClient(str(settings.user_session_path), settings.api_id, settings.api_hash)
+    user_session = StringSession(settings.telegram_user_session) if settings.telegram_user_session else str(settings.user_session_path)
+    user_client = TelegramClient(user_session, settings.api_id, settings.api_hash)
     telegram_client = TelegramClient(str(settings.bot_session_path), settings.api_id, settings.api_hash)
     try:
         await user_client.connect()
@@ -423,12 +432,7 @@ async def configure_bot_commands(client: TelegramClient) -> None:
         types.BotCommand(command="cancel", description="Cancel the active upload"),
         types.BotCommand(command="courses", description="Browse published courses"),
         types.BotCommand(command="continue", description="Continue recent course content"),
-        types.BotCommand(command="login", description="Admin: check MTProto login"),
-        types.BotCommand(command="logout", description="Admin: log out of MTProto"),
-        types.BotCommand(command="admin_token", description="Admin: open dashboard login"),
-        types.BotCommand(command="course_new", description="Admin: create a draft course"),
-        types.BotCommand(command="course_publish", description="Admin: publish a course ID"),
-        types.BotCommand(command="subject_new", description="Admin: add a subject to a course"),
+        types.BotCommand(command="update", description="Update topics (chat admins only)"),
     ]
     await client(
         functions.bots.SetBotCommandsRequest(
@@ -783,7 +787,10 @@ def register_bot_handlers(application: FastAPI) -> None:
 
     @client.on(events.NewMessage(pattern=r"^/help(?:@\w+)?$", incoming=True))
     async def help_handler(event):
-        await event.reply("Commands: /upload, /mystorage, /search query, /delete FILE_ID, /stats, /cancel, /courses, /continue, /help. Admin: /login, /logout, /admin_token, /course_new, /course_publish, /subject_new.")
+        message = "Commands: /upload, /mystorage, /search query, /delete FILE_ID, /stats, /cancel, /courses, /continue, /update (chat admins only), /help."
+        if event.is_private and event.sender_id == settings.admin_id:
+            message += " Admin: /login, /logout, /admin_token, /course_new, /course_publish, /subject_new."
+        await event.reply(message)
 
     @client.on(events.NewMessage(pattern=r"^/login(?:@\w+)?$", incoming=True))
     async def mtproto_login_handler(event):
@@ -820,6 +827,10 @@ def register_bot_handlers(application: FastAPI) -> None:
 
     @client.on(events.NewMessage(pattern=r"^/upload(?:@\w+)?$", incoming=True))
     async def upload_handler(event):
+        user_record = await database.users.find_one({"telegram_user_id": event.sender_id})
+        if not user_can_upload(user_record, event.sender_id, settings.admin_id):
+            await event.reply("This account is not authorized to upload. Ask the administrator for upload access.")
+            return
         await event.reply("Send the file as a document, video, audio file, or photo. Upload size is subject to Telegram limits and the server configuration.")
 
     @client.on(events.NewMessage(pattern=r"^/mystorage(?:@\w+)?$", incoming=True))
@@ -883,6 +894,9 @@ def register_bot_handlers(application: FastAPI) -> None:
         if user_record and user_record.get("banned"):
             await event.reply("Your account is currently restricted from uploading.")
             return
+        if not user_can_upload(user_record, user_id, settings.admin_id):
+            await event.reply("This account is not authorized to upload. Ask the administrator for upload access.")
+            return
         user_limit = user_record.get("max_upload_bytes") if user_record else None
         message_size = int(getattr(getattr(event.message, "document", None), "size", 0) or 0)
         if user_limit is not None and message_size > user_limit:
@@ -920,3 +934,4 @@ def register_bot_handlers(application: FastAPI) -> None:
             application.state.upload_tasks.pop(user_id, None)
 
     register_course_handlers(client, database, settings)
+    register_topic_archive_handlers(client, settings)
