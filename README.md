@@ -69,7 +69,7 @@ In `/admin`, use **Play** on any stored video to open the built-in player. It us
 
 ## Deployment
 
-- Docker: build with `docker build -t hr-stream .`; provide the required environment variables as runtime secrets, never bake them into the image. The container runs as a non-root user; mount persistent storage at `/home/app/.hr-stream` for the bot session and topic archive.
+- Docker: build with `docker build -t hr-stream .`; provide the required environment variables as runtime secrets, never bake them into the image. A local `.env` file is not copied into the image, so configure these variables in the hosting provider's environment settings. If startup reports missing variables, add the named settings there and redeploy. The container runs as a non-root user; mount persistent storage at `/home/app/.hr-stream` for the bot session and topic archive.
 - Render: `render.yaml` declares the new settings and a disk. Set their values in the Render dashboard and provision MongoDB separately. The user session itself is encrypted in MongoDB.
 - Koyeb: `koyeb.yaml` deploys the existing Dockerfile on port `8000`; no buildpack is needed. Create Koyeb secrets named `api-id`, `api-hash`, `bot-token`, `admin-ids`, `mongo-uri`, `encryption-key`, and `storage-channel-id`. The manifest maps these secrets to the required environment variables; `DB_NAME` defaults to `telegram_cloud`. Generate the encryption key locally using the command in Configuration, then save it as the `encryption-key` secret. Provision MongoDB separately; the encrypted user session is stored there.
 - VPS: keep `~/.hr-stream` on persistent storage, run behind HTTPS, and supervise `uvicorn app.main:app --host 0.0.0.0 --port 8000`.
