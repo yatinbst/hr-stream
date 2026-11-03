@@ -39,11 +39,17 @@
     .item-meta { display:block; margin-top:4px; color:var(--muted); font-size:12px; }
     .status { min-height:22px; margin:12px 0; color:var(--muted); font-size:13px; }
     .status.error { color:var(--coral); }
-    .player { display:none; margin-top:24px; background:#142323; color:#f5faf7; border-radius:5px; overflow:hidden; }
-    .player.visible { display:block; }
-    .player-head { padding:13px 16px; border-bottom:1px solid #344746; }
-    .player-video { display:block; width:100%; max-height:72dvh; aspect-ratio:16/9; background:#050909; object-fit:contain; }
-    .player-note { padding:10px 16px; color:#c3d1ca; font-size:12px; }
+    .player { width:min(1040px,calc(100vw - 28px)); max-width:none; max-height:calc(100dvh - 28px); padding:0; overflow:auto; border:1px solid #465958; border-radius:6px; background:#142323; color:#f5faf7; box-shadow:0 24px 80px rgba(0,0,0,.35); }
+    .player::backdrop { background:rgba(8,21,21,.78); backdrop-filter:blur(4px); }
+    .player-head,.player-foot { display:flex; align-items:center; justify-content:space-between; gap:16px; padding:14px 18px; }
+    .player-head { border-bottom:1px solid #344746; }
+    .player-head strong { overflow-wrap:anywhere; color:white; }
+    .player-video { display:block; width:100%; max-height:min(68dvh,680px); aspect-ratio:16/9; background:#050909; object-fit:contain; }
+    .player-foot { flex-wrap:wrap; border-top:1px solid #344746; color:#c3d1ca; font-size:12px; }
+    .player-foot label { display:flex; align-items:center; gap:8px; }
+    .player-foot select { min-height:34px; border:1px solid #506460; border-radius:3px; padding:5px 8px; background:#223635; color:white; }
+    .player-status { min-height:34px; padding:8px 18px; color:#c3d1ca; font-size:12px; }
+    .player-status.error { color:#ffb8a9; }
     @media(max-width:640px) { main { padding:24px 14px 48px; } .mast-inner { padding:12px 14px; } h1 { font-size:25px; } .catalog { grid-template-columns:1fr; } .item { min-height:72px; } .navline { align-items:flex-start; flex-direction:column; } }
   </style>
 </head>
@@ -55,7 +61,12 @@
     <div class="navline"><div class="crumbs" id="breadcrumbs"></div><button class="button secondary" id="home" type="button">Home</button></div>
     <p class="status" id="status" role="status" aria-live="polite">Loading courses...</p>
     <section class="catalog" id="catalog" aria-label="Course navigation"></section>
-    <section class="player" id="player"><header class="player-head"><strong id="player-title"></strong></header><video class="player-video" id="video" controls playsinline preload="metadata"></video><div class="player-note" id="player-status">Seeking is delivered from Telegram with HTTP byte ranges.</div></section>
+    <dialog class="player" id="player" aria-labelledby="player-title">
+      <header class="player-head"><strong id="player-title">Stream player</strong><button class="button secondary" id="close-player" type="button">Close</button></header>
+      <video class="player-video" id="video" controls playsinline preload="metadata"></video>
+      <div class="player-status" id="player-status" role="status" aria-live="polite">Seeking is delivered from Telegram with HTTP byte ranges.</div>
+      <footer class="player-foot"><span>Telegram stream · byte-range seeking</span><label for="playback-speed">Speed<select id="playback-speed" aria-label="Playback speed"><option value="0.75">0.75x</option><option value="1" selected>1x</option><option value="1.25">1.25x</option><option value="1.5">1.5x</option><option value="2">2x</option></select></label></footer>
+    </dialog>
   </main>
   <script>
     const state = { course: null, subject: null, chapter: null, offset: 0, query: "" };
@@ -69,7 +80,8 @@
       return response.json();
     }
     function setStatus(message, error = false) { status.textContent = message; status.classList.toggle("error", error); }
-    function stopVideo() { video.pause(); video.removeAttribute("src"); video.load(); player.classList.remove("visible"); }
+    function clearVideo() { video.pause(); video.removeAttribute("src"); video.load(); }
+    function stopVideo() { if (player.open) player.close(); clearVideo(); }
     function setCrumbs(items) {
       const target = document.querySelector("#breadcrumbs"); target.replaceChildren();
       const home = document.createElement("button"); home.type = "button"; home.textContent = "Courses"; home.onclick = () => showCourses(0, state.query); target.append(home);
@@ -117,10 +129,16 @@
     }
     function openContent(content) {
       if (content.kind === "video" && content.stream_url) {
-        video.src = content.stream_url; video.load(); player.classList.add("visible");
         document.querySelector("#player-title").textContent = content.title;
-        document.querySelector("#player-status").textContent = "Seeking is served with HTTP byte ranges from Telegram.";
-        video.play().catch(() => {}); player.scrollIntoView({ behavior: "smooth", block: "nearest" });
+        const playerStatus = document.querySelector("#player-status");
+        playerStatus.textContent = "Connecting to the Telegram stream...";
+        playerStatus.classList.remove("error");
+        document.querySelector("#playback-speed").value = "1";
+        video.playbackRate = 1;
+        video.src = content.stream_url;
+        video.load();
+        if (!player.open) player.showModal();
+        video.play().catch(() => { playerStatus.textContent = "Stream ready. Press play to start."; });
       } else if (content.stream_url) {
         window.open(content.stream_url, "_blank", "noopener,noreferrer");
       } else if (content.external_url) {
@@ -129,7 +147,18 @@
     }
     document.querySelector("#search-form").addEventListener("submit", event => { event.preventDefault(); showCourses(0, document.querySelector("#search").value.trim()); });
     document.querySelector("#home").addEventListener("click", () => { document.querySelector("#search").value = ""; showCourses(); });
-    video.addEventListener("error", () => { if (video.currentSrc) document.querySelector("#player-status").textContent = "Playback failed or the signed URL expired. Reopen this content to refresh the link."; });
+    document.querySelector("#close-player").addEventListener("click", () => player.close());
+    document.querySelector("#playback-speed").addEventListener("change", event => { video.playbackRate = Number(event.target.value); });
+    player.addEventListener("close", clearVideo);
+    video.addEventListener("waiting", () => { document.querySelector("#player-status").textContent = "Buffering from Telegram..."; });
+    video.addEventListener("playing", () => { document.querySelector("#player-status").textContent = "Streaming"; document.querySelector("#player-status").classList.remove("error"); });
+    video.addEventListener("error", () => {
+      if (video.currentSrc) {
+        const playerStatus = document.querySelector("#player-status");
+        playerStatus.textContent = "Playback failed or the signed URL expired. Reopen this content to refresh the link.";
+        playerStatus.classList.add("error");
+      }
+    });
     showCourses();
   </script>
 </body>

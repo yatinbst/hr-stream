@@ -55,6 +55,10 @@ class MemoryCollection:
                 if not any(self._matches(record, condition) for condition in expected):
                     return False
                 continue
+            if field == "$and":
+                if not all(self._matches(record, condition) for condition in expected):
+                    return False
+                continue
             actual = record.get(field)
             if isinstance(expected, dict):
                 if "$ne" in expected and actual == expected["$ne"]:
@@ -171,15 +175,192 @@ def test_course_hierarchy_crud_preserves_telegram_file_on_default_delete():
                 "title": "Lecture 01", "kind": "video", "file_id": "file-1", "is_free": True,
             })
             content_id = created_content.json()["content"]["content_id"]
+            public_courses = await client.get("/api/v1/courses")
+            public_subjects = await client.get(f"/api/v1/courses/{course_id}/subjects")
+            public_chapters = await client.get(f"/api/v1/subjects/{subject_id}/chapters")
+            public_contents = await client.get(f"/api/v1/chapters/{chapter_id}/contents")
             removed = await client.delete(f"/api/v1/cms/chapters/{chapter_id}", headers=headers)
 
         assert created_course.status_code == 200
         assert created_subject.status_code == 200
         assert created_chapter.status_code == 200
         assert created_content.status_code == 200
+        assert [course["course_id"] for course in public_courses.json()["courses"]] == [course_id]
+        assert [subject["subject_id"] for subject in public_subjects.json()["subjects"]] == [subject_id]
+        assert [chapter["chapter_id"] for chapter in public_chapters.json()["chapters"]] == [chapter_id]
+        assert [content["content_id"] for content in public_contents.json()["contents"]] == [content_id]
+        assert public_contents.json()["contents"][0]["stream_url"]
         assert removed.json()["deleted"] == chapter_id
         assert await database.contents.count_documents({"content_id": content_id}) == 0
         assert await database.files.count_documents({"file_id": "file-1"}) == 1
+
+    asyncio.run(run())
+
+
+def test_course_hierarchy_fields_status_validation_reorder_and_delete():
+    async def run():
+        database = configure_cms_app()
+        database.files.records.append({
+            "file_id": "thumbnail-1", "owner_id": 42, "filename": "thumbnail.jpg",
+            "file_size": 100, "mime_type": "image/jpeg",
+        })
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            headers = super_headers()
+            invalid_course = await client.post(
+                "/api/v1/cms/courses",
+                headers=headers,
+                json={"name": "Invalid course", "allowed_user_ids": [0]},
+            )
+            course_response = await client.post("/api/v1/cms/courses", headers=headers, json={
+                "name": "CA Intermediate September 2027",
+                "short_name": "CA Inter",
+                "attempt": "September 2027",
+                "status": "published",
+                "visibility": "public",
+                "display_order": 3,
+                "thumbnail_file_id": "thumbnail-1",
+            })
+            course = course_response.json()["course"]
+            course_id = course["course_id"]
+            duplicate_course = await client.post(
+                "/api/v1/cms/courses", headers=headers, json={"name": " ca intermediate september 2027 "},
+            )
+            other_course = await client.post("/api/v1/cms/courses", headers=headers, json={"name": "CA Final"})
+            other_course_id = other_course.json()["course"]["course_id"]
+
+            first_subject = await client.post(
+                f"/api/v1/cms/courses/{course_id}/subjects",
+                headers=headers,
+                json={"name": "Taxation", "subject_code": "TX", "status": "active", "display_order": 2},
+            )
+            subject_id = first_subject.json()["subject"]["subject_id"]
+            matching_courses = await client.get(
+                "/api/v1/cms/courses?q=September&status=published&limit=1&offset=0",
+                headers=headers,
+            )
+            same_subject_other_course = await client.post(
+                f"/api/v1/cms/courses/{other_course_id}/subjects",
+                headers=headers,
+                json={"name": "Taxation"},
+            )
+            duplicate_subject = await client.post(
+                f"/api/v1/cms/courses/{course_id}/subjects",
+                headers=headers,
+                json={"name": " taxation "},
+            )
+            duplicate_subject_code = await client.post(
+                f"/api/v1/cms/courses/{course_id}/subjects",
+                headers=headers,
+                json={"name": "Taxation Advanced", "subject_code": "tx"},
+            )
+            first_chapter = await client.post(
+                f"/api/v1/cms/subjects/{subject_id}/chapters",
+                headers=headers,
+                json={"chapter_number": "1", "name": "Introduction"},
+            )
+            chapter_id = first_chapter.json()["chapter"]["chapter_id"]
+            second_chapter = await client.post(
+                f"/api/v1/cms/subjects/{subject_id}/chapters",
+                headers=headers,
+                json={"chapter_number": "2", "name": "Income tax"},
+            )
+            second_chapter_id = second_chapter.json()["chapter"]["chapter_id"]
+            matching_subjects = await client.get(
+                f"/api/v1/cms/courses/{course_id}/subjects?q=TX&status=active",
+                headers=headers,
+            )
+            duplicate_number = await client.post(
+                f"/api/v1/cms/subjects/{subject_id}/chapters",
+                headers=headers,
+                json={"chapter_number": "1", "name": "Another chapter"},
+            )
+            reordered = await client.put(
+                f"/api/v1/cms/subjects/{subject_id}/chapters/reorder",
+                headers=headers,
+                json={"ids": [second_chapter_id, chapter_id]},
+            )
+            edited = await client.patch(
+                f"/api/v1/cms/chapters/{chapter_id}",
+                headers=headers,
+                json={"name": "Foundations", "chapter_number": "1A", "display_order": 1},
+            )
+            disabled_chapter = await client.patch(
+                f"/api/v1/cms/chapters/{chapter_id}",
+                headers=headers,
+                json={"status": "disabled"},
+            )
+            public_while_chapter_disabled = await client.get(f"/api/v1/subjects/{subject_id}/chapters")
+            reenabled_chapter = await client.patch(
+                f"/api/v1/cms/chapters/{chapter_id}",
+                headers=headers,
+                json={"status": "active"},
+            )
+            archived_subject = await client.patch(
+                f"/api/v1/cms/subjects/{subject_id}",
+                headers=headers,
+                json={"status": "archived"},
+            )
+            public_subjects = await client.get(f"/api/v1/courses/{course_id}/subjects")
+            restored_subject = await client.patch(
+                f"/api/v1/cms/subjects/{subject_id}",
+                headers=headers,
+                json={"status": "active"},
+            )
+            updated_course = await client.patch(
+                f"/api/v1/cms/courses/{course_id}",
+                headers=headers,
+                json={"name": "CA Intermediate Sep 2027", "display_order": 4, "thumbnail_file_id": None},
+            )
+            disabled_course = await client.patch(
+                f"/api/v1/cms/courses/{course_id}",
+                headers=headers,
+                json={"status": "disabled"},
+            )
+            public_while_disabled = await client.get("/api/v1/courses")
+            reenabled_course = await client.patch(
+                f"/api/v1/cms/courses/{course_id}",
+                headers=headers,
+                json={"status": "published"},
+            )
+            hierarchy = await client.get(f"/api/v1/cms/courses/{course_id}", headers=headers)
+            delete_course = await client.delete(f"/api/v1/cms/courses/{course_id}", headers=headers)
+
+        assert invalid_course.status_code == 422
+        assert course_response.status_code == 200
+        assert course["short_name"] == "CA Inter"
+        assert course["attempt"] == "September 2027"
+        assert course["display_order"] == 3
+        assert duplicate_course.status_code == 409
+        assert matching_courses.json()["total"] == 1
+        assert matching_courses.json()["courses"][0]["subject_count"] == 1
+        assert same_subject_other_course.status_code == 200
+        assert duplicate_subject.status_code == 409
+        assert duplicate_subject_code.status_code == 409
+        assert matching_subjects.json()["total"] == 1
+        assert matching_subjects.json()["subjects"][0]["chapter_count"] == 2
+        assert duplicate_number.status_code == 409
+        assert reordered.status_code == 200
+        assert reordered.json()["ordered_ids"] == [second_chapter_id, chapter_id]
+        assert edited.json()["chapter"]["name"] == "Foundations"
+        assert edited.json()["chapter"]["chapter_number"] == "1A"
+        assert edited.json()["chapter"]["sort_order"] == 1
+        assert disabled_chapter.json()["chapter"]["status"] == "disabled"
+        assert all(item["chapter_id"] != chapter_id for item in public_while_chapter_disabled.json()["chapters"])
+        assert reenabled_chapter.json()["chapter"]["status"] == "active"
+        assert archived_subject.json()["subject"]["status"] == "archived"
+        assert public_subjects.json()["subjects"] == []
+        assert restored_subject.json()["subject"]["status"] == "active"
+        assert updated_course.json()["course"]["name"] == "CA Intermediate Sep 2027"
+        assert updated_course.json()["course"]["thumbnail_file_id"] is None
+        assert disabled_course.json()["course"]["status"] == "disabled"
+        assert public_while_disabled.json()["courses"] == []
+        assert reenabled_course.json()["course"]["status"] == "published"
+        assert hierarchy.json()["course"]["subject_count"] == 1
+        assert hierarchy.json()["course"]["chapter_count"] == 2
+        assert delete_course.json()["deleted"] == course_id
+        assert await database.subjects.count_documents({"subject_id": subject_id}) == 0
+        assert await database.subjects.count_documents({"course_id": other_course_id}) == 1
 
     asyncio.run(run())
 

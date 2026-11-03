@@ -39,10 +39,18 @@ def register_course_handlers(client: TelegramClient, database, settings) -> None
     async def user_can_open_content(content: dict, user_id: int) -> bool:
         if not content.get("enabled", True) or (not content.get("is_free", True) and user_id not in content.get("allowed_user_ids", [])):
             return False
-        chapter = await database.chapters.find_one({"chapter_id": content["chapter_id"], "visible": True})
+        chapter = await database.chapters.find_one({
+            "chapter_id": content["chapter_id"],
+            "visible": True,
+            "$or": [{"status": "active"}, {"status": {"$exists": False}}],
+        })
         if not chapter or (not chapter.get("is_free", True) and user_id not in chapter.get("allowed_user_ids", [])):
             return False
-        subject = await database.subjects.find_one({"subject_id": chapter["subject_id"], "visibility": "public"})
+        subject = await database.subjects.find_one({
+            "subject_id": chapter["subject_id"],
+            "visibility": "public",
+            "$or": [{"status": "active"}, {"status": {"$exists": False}}],
+        })
         if not subject:
             return False
         course = await database.courses.find_one({"course_id": subject["course_id"], "status": "published"})
@@ -130,7 +138,11 @@ def register_course_handlers(client: TelegramClient, database, settings) -> None
                 if not course or not user_can_access(course, user_id):
                     await event.answer("Course not available", alert=True)
                     return
-                cursor = database.subjects.find({"course_id": course["course_id"], "visibility": "public"}).sort("sort_order", 1)
+                cursor = database.subjects.find({
+                    "course_id": course["course_id"],
+                    "visibility": "public",
+                    "$or": [{"status": "active"}, {"status": {"$exists": False}}],
+                }).sort("sort_order", 1)
                 rows = []
                 async for subject in cursor:
                     rows.append([Button.inline(subject["name"][:60], data=f"cms:s:{subject['subject_id']}".encode())])
@@ -138,7 +150,11 @@ def register_course_handlers(client: TelegramClient, database, settings) -> None
                 await event.edit(course["name"], buttons=rows)
                 return
             if action == "s":
-                subject = await database.subjects.find_one({"subject_id": parts[2], "visibility": "public"})
+                subject = await database.subjects.find_one({
+                    "subject_id": parts[2],
+                    "visibility": "public",
+                    "$or": [{"status": "active"}, {"status": {"$exists": False}}],
+                })
                 if not subject:
                     await event.answer("Subject not available", alert=True)
                     return
@@ -146,7 +162,11 @@ def register_course_handlers(client: TelegramClient, database, settings) -> None
                 if not course or not user_can_access(course, user_id):
                     await event.answer("Course not available", alert=True)
                     return
-                cursor = database.chapters.find({"subject_id": subject["subject_id"], "visible": True}).sort("sort_order", 1)
+                cursor = database.chapters.find({
+                    "subject_id": subject["subject_id"],
+                    "visible": True,
+                    "$or": [{"status": "active"}, {"status": {"$exists": False}}],
+                }).sort("sort_order", 1)
                 rows = []
                 async for chapter in cursor:
                     if chapter.get("is_free", True) or user_id in chapter.get("allowed_user_ids", []):
@@ -155,11 +175,19 @@ def register_course_handlers(client: TelegramClient, database, settings) -> None
                 await event.edit(subject["name"], buttons=rows)
                 return
             if action == "h":
-                chapter = await database.chapters.find_one({"chapter_id": parts[2], "visible": True})
+                chapter = await database.chapters.find_one({
+                    "chapter_id": parts[2],
+                    "visible": True,
+                    "$or": [{"status": "active"}, {"status": {"$exists": False}}],
+                })
                 if not chapter or (not chapter.get("is_free", True) and user_id not in chapter.get("allowed_user_ids", [])):
                     await event.answer("Chapter not available", alert=True)
                     return
-                subject = await database.subjects.find_one({"subject_id": chapter["subject_id"], "visibility": "public"})
+                subject = await database.subjects.find_one({
+                    "subject_id": chapter["subject_id"],
+                    "visibility": "public",
+                    "$or": [{"status": "active"}, {"status": {"$exists": False}}],
+                })
                 course = await database.courses.find_one({"course_id": subject["course_id"], "status": "published"}) if subject else None
                 if not course or not user_can_access(course, user_id):
                     await event.answer("Chapter not available", alert=True)
@@ -177,8 +205,16 @@ def register_course_handlers(client: TelegramClient, database, settings) -> None
                 if not content or (not content.get("is_free", True) and user_id not in content.get("allowed_user_ids", [])):
                     await event.answer("Content not available", alert=True)
                     return
-                chapter = await database.chapters.find_one({"chapter_id": content["chapter_id"], "visible": True})
-                subject = await database.subjects.find_one({"subject_id": chapter["subject_id"], "visibility": "public"}) if chapter else None
+                chapter = await database.chapters.find_one({
+                    "chapter_id": content["chapter_id"],
+                    "visible": True,
+                    "$or": [{"status": "active"}, {"status": {"$exists": False}}],
+                })
+                subject = await database.subjects.find_one({
+                    "subject_id": chapter["subject_id"],
+                    "visibility": "public",
+                    "$or": [{"status": "active"}, {"status": {"$exists": False}}],
+                }) if chapter else None
                 course = await database.courses.find_one({"course_id": subject["course_id"], "status": "published"}) if subject else None
                 if not course or not user_can_access(course, user_id):
                     await event.answer("Content not available", alert=True)

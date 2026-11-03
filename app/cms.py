@@ -5,7 +5,7 @@ from typing import Literal
 from urllib.parse import urlsplit
 
 from fastapi import APIRouter, HTTPException, Request
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, PositiveInt
 
 from app.admin_auth import ROLE_PERMISSIONS, require_admin
 from app.config import SIGNED_URL_TTL_SECONDS, get_settings
@@ -17,32 +17,41 @@ public_router = APIRouter(prefix="/api/v1", tags=["public courses"])
 
 class CourseInput(BaseModel):
     name: str | None = Field(default=None, min_length=1, max_length=160)
+    short_name: str | None = Field(default=None, max_length=60)
     description: str | None = Field(default=None, max_length=5000)
     category: str | None = Field(default=None, max_length=100)
+    attempt: str | None = Field(default=None, max_length=100)
     language: str | None = Field(default=None, max_length=40)
-    status: Literal["draft", "published", "archived"] | None = None
+    status: Literal["draft", "published", "disabled", "archived"] | None = None
     visibility: Literal["public", "private", "restricted", "premium"] | None = None
-    sort_order: int | None = None
-    allowed_user_ids: list[int] | None = None
+    sort_order: int | None = Field(default=None, ge=0)
+    display_order: int | None = Field(default=None, ge=0)
+    allowed_user_ids: list[PositiveInt] | None = None
     thumbnail_file_id: str | None = None
 
 
 class SubjectInput(BaseModel):
     name: str | None = Field(default=None, min_length=1, max_length=160)
+    subject_code: str | None = Field(default=None, max_length=60)
     description: str | None = Field(default=None, max_length=5000)
     visibility: Literal["public", "private", "restricted"] | None = None
-    sort_order: int | None = None
+    status: Literal["active", "disabled", "archived"] | None = None
+    sort_order: int | None = Field(default=None, ge=0)
+    display_order: int | None = Field(default=None, ge=0)
     thumbnail_file_id: str | None = None
     announcement: str | None = Field(default=None, max_length=2000)
 
 
 class ChapterInput(BaseModel):
     name: str | None = Field(default=None, min_length=1, max_length=160)
+    chapter_number: str | None = Field(default=None, max_length=30)
     description: str | None = Field(default=None, max_length=5000)
-    sort_order: int | None = None
+    status: Literal["active", "disabled", "archived"] | None = None
+    sort_order: int | None = Field(default=None, ge=0)
+    display_order: int | None = Field(default=None, ge=0)
     visible: bool | None = None
     is_free: bool | None = None
-    allowed_user_ids: list[int] | None = None
+    allowed_user_ids: list[PositiveInt] | None = None
     thumbnail_file_id: str | None = None
 
 
@@ -55,7 +64,7 @@ class ContentInput(BaseModel):
     sort_order: int | None = None
     is_free: bool | None = None
     enabled: bool | None = None
-    allowed_user_ids: list[int] | None = None
+    allowed_user_ids: list[PositiveInt] | None = None
 
 
 class ReorderInput(BaseModel):
@@ -115,6 +124,44 @@ def _now() -> datetime:
     return datetime.now(timezone.utc)
 
 
+def _display_order(record: dict) -> dict:
+    record["display_order"] = record.get("sort_order", 0)
+    return record
+
+
+def _apply_display_order(values: dict) -> dict:
+    if "display_order" in values:
+        display_order = values.pop("display_order")
+        if display_order is not None:
+            values["sort_order"] = display_order
+    if values.get("sort_order") is None:
+        values.pop("sort_order", None)
+    return values
+
+
+async def _ensure_unique_name(
+    database,
+    collection_name: str,
+    parent_field: str | None,
+    parent_id: str | None,
+    name: str | None,
+    id_field: str,
+    exclude_id: str | None = None,
+    field_label: str = "Name",
+    record_field: str = "name",
+) -> None:
+    normalized_name = (name or "").strip()
+    if not normalized_name:
+        raise HTTPException(status_code=422, detail=f"{field_label} is required")
+    query = {record_field: {"$regex": f"^{re.escape(normalized_name)}$", "$options": "i"}}
+    if parent_field and parent_id:
+        query[parent_field] = parent_id
+    if exclude_id:
+        query[id_field] = {"$ne": exclude_id}
+    if await getattr(database, collection_name).find_one(query):
+        raise HTTPException(status_code=409, detail=f"A {field_label.lower()} with this name already exists here")
+
+
 async def _get_hierarchy(database, course_id: str) -> tuple[dict, list[dict], list[dict], list[dict]]:
     course = await database.courses.find_one({"course_id": course_id})
     if not course:
@@ -124,6 +171,21 @@ async def _get_hierarchy(database, course_id: str) -> tuple[dict, list[dict], li
     chapters = await database.chapters.find({"subject_id": {"$in": subject_ids}}).sort("sort_order", 1).to_list(5000) if subject_ids else []
     chapter_ids = [item["chapter_id"] for item in chapters]
     contents = await database.contents.find({"chapter_id": {"$in": chapter_ids}}).sort("sort_order", 1).to_list(10000) if chapter_ids else []
+    course["subject_count"] = len(subjects)
+    course["chapter_count"] = len(chapters)
+    _display_order(course)
+    chapter_counts: dict[str, int] = {}
+    for chapter in chapters:
+        chapter_counts[chapter["subject_id"]] = chapter_counts.get(chapter["subject_id"], 0) + 1
+    content_counts: dict[str, int] = {}
+    for content in contents:
+        content_counts[content["chapter_id"]] = content_counts.get(content["chapter_id"], 0) + 1
+    for subject in subjects:
+        subject["chapter_count"] = chapter_counts.get(subject["subject_id"], 0)
+        _display_order(subject)
+    for chapter in chapters:
+        chapter["content_count"] = content_counts.get(chapter["chapter_id"], 0)
+        _display_order(chapter)
     return course, subjects, chapters, contents
 
 
@@ -161,13 +223,16 @@ async def _remove_tree(request: Request, contents: list[dict], delete_stored_fil
 async def _reorder(database, collection_name: str, parent_field: str, parent_id: str, ids: list[str], id_field: str):
     if len(set(ids)) != len(ids):
         raise HTTPException(status_code=422, detail="Order list contains duplicate IDs")
-    collection = database[collection_name]
+    collection = getattr(database, collection_name)
     records = await collection.find({parent_field: parent_id}, {id_field: 1}).to_list(5000)
     existing_ids = {record[id_field] for record in records}
     if set(ids) != existing_ids:
         raise HTTPException(status_code=422, detail="Order list must include every child exactly once")
     for position, item_id in enumerate(ids):
-        await collection.update_one({id_field: item_id, parent_field: parent_id}, {"$set": {"sort_order": position, "updated_at": _now()}})
+        await collection.update_one(
+            {id_field: item_id, parent_field: parent_id},
+            {"$set": {"sort_order": position, "display_order": position, "updated_at": _now()}},
+        )
     return {"ordered_ids": ids}
 
 
@@ -200,15 +265,53 @@ async def cms_overview(request: Request):
 
 
 @admin_router.get("/courses")
-async def list_courses(request: Request, q: str = "", include_archived: bool = True):
+async def list_courses(
+    request: Request,
+    q: str = "",
+    status: str = "",
+    include_archived: bool = True,
+    limit: int = 50,
+    offset: int = 0,
+):
     await require_admin(request, "courses.view")
     query = {}
-    if not include_archived:
+    if status:
+        if status not in {"draft", "published", "disabled", "archived"}:
+            raise HTTPException(status_code=422, detail="Invalid course status")
+        query["status"] = status
+    elif not include_archived:
         query["status"] = {"$ne": "archived"}
     if q.strip():
-        query["name"] = {"$regex": re.escape(q.strip()[:100]), "$options": "i"}
-    cursor = request.app.state.database.courses.find(query).sort([("sort_order", 1), ("created_at", -1)]).limit(500)
-    return {"courses": [_document(record) async for record in cursor]}
+        term = {"$regex": re.escape(q.strip()[:100]), "$options": "i"}
+        query["$or"] = [{"name": term}, {"short_name": term}, {"description": term}, {"category": term}, {"attempt": term}]
+    database = request.app.state.database
+    page_size = min(max(limit, 1), 100)
+    page_offset = max(offset, 0)
+    cursor = database.courses.find(query).sort([("sort_order", 1), ("created_at", -1)]).skip(page_offset).limit(page_size)
+    courses = [record async for record in cursor]
+    course_ids = [record["course_id"] for record in courses]
+    subjects = await database.subjects.find({"course_id": {"$in": course_ids}}).to_list(5000) if course_ids else []
+    subject_ids = [record["subject_id"] for record in subjects]
+    chapters = await database.chapters.find({"subject_id": {"$in": subject_ids}}).to_list(10000) if subject_ids else []
+    subject_counts: dict[str, int] = {}
+    for subject in subjects:
+        subject_counts[subject["course_id"]] = subject_counts.get(subject["course_id"], 0) + 1
+    chapter_counts: dict[str, int] = {}
+    subjects_by_id = {record["subject_id"]: record["course_id"] for record in subjects}
+    for chapter in chapters:
+        course_id = subjects_by_id.get(chapter["subject_id"])
+        if course_id:
+            chapter_counts[course_id] = chapter_counts.get(course_id, 0) + 1
+    for course in courses:
+        course["subject_count"] = subject_counts.get(course["course_id"], 0)
+        course["chapter_count"] = chapter_counts.get(course["course_id"], 0)
+        _display_order(course)
+    return {
+        "courses": [_document(record) for record in courses],
+        "total": await database.courses.count_documents(query),
+        "offset": page_offset,
+        "limit": page_size,
+    }
 
 
 @admin_router.get("/files")
@@ -221,20 +324,24 @@ async def list_cms_files(request: Request, limit: int = 500):
 @admin_router.post("/courses")
 async def create_course(payload: CourseInput, request: Request):
     admin = await require_admin(request, "courses.manage")
-    values = payload.model_dump(exclude_unset=True)
-    if not values.get("name"):
-        raise HTTPException(status_code=422, detail="Course name is required")
+    values = _apply_display_order(payload.model_dump(exclude_unset=True))
+    values["name"] = (values.get("name") or "").strip()
+    await _ensure_unique_name(request.app.state.database, "courses", None, None, values["name"], "course_id", field_label="Course name")
     await _check_thumbnail(request.app.state.database, values)
     now = _now()
+    display_order = values.get("sort_order", 0)
     record = {
         "course_id": uuid.uuid4().hex,
-        "name": values.get("name"),
+        "name": values["name"],
+        "short_name": (values.get("short_name") or "").strip(),
         "description": values.get("description", ""),
-        "category": values.get("category", ""),
+        "category": (values.get("category") or "").strip(),
+        "attempt": (values.get("attempt") or "").strip(),
         "language": values.get("language", "English"),
         "status": values.get("status", "draft"),
         "visibility": values.get("visibility", "private"),
-        "sort_order": values.get("sort_order", 0),
+        "sort_order": display_order,
+        "display_order": display_order,
         "allowed_user_ids": values.get("allowed_user_ids", []),
         "thumbnail_file_id": values.get("thumbnail_file_id"),
         "created_by": admin["telegram_user_id"],
@@ -261,9 +368,25 @@ async def get_course(course_id: str, request: Request):
 async def update_course(course_id: str, payload: CourseInput, request: Request):
     await require_admin(request, "courses.manage")
     database = request.app.state.database
-    if not await database.courses.find_one({"course_id": course_id}):
+    current = await database.courses.find_one({"course_id": course_id})
+    if not current:
         raise HTTPException(status_code=404, detail="Course not found")
-    values = payload.model_dump(exclude_unset=True, exclude_none=True)
+    values = payload.model_dump(exclude_unset=True)
+    values = {key: value for key, value in values.items() if value is not None or key == "thumbnail_file_id"}
+    values = _apply_display_order(values)
+    if "name" in values:
+        if not values["name"].strip():
+            raise HTTPException(status_code=422, detail="Course name is required")
+        values["name"] = values["name"].strip()
+    if "name" in values:
+        await _ensure_unique_name(database, "courses", None, None, values["name"], "course_id", course_id, "Course name")
+    if "short_name" in values:
+        values["short_name"] = (values["short_name"] or "").strip()
+    for field in ("category", "attempt"):
+        if field in values:
+            values[field] = (values[field] or "").strip()
+    if "sort_order" in values:
+        values["display_order"] = values["sort_order"]
     await _check_thumbnail(database, values)
     if values:
         values["updated_at"] = _now()
@@ -275,7 +398,7 @@ async def update_course(course_id: str, payload: CourseInput, request: Request):
 async def delete_course(course_id: str, request: Request, delete_stored_files: bool = False):
     await require_admin(request, "courses.manage")
     database = request.app.state.database
-    course, subjects, chapters, contents = await _get_hierarchy(database, course_id)
+    _, subjects, chapters, contents = await _get_hierarchy(database, course_id)
     deleted_files = await _remove_tree(request, contents, delete_stored_files)
     await database.chapters.delete_many({"chapter_id": {"$in": [item["chapter_id"] for item in chapters]}})
     await database.subjects.delete_many({"subject_id": {"$in": [item["subject_id"] for item in subjects]}})
@@ -294,7 +417,10 @@ async def reorder_courses(payload: ReorderInput, request: Request):
     if set(payload.ids) != {item["course_id"] for item in records}:
         raise HTTPException(status_code=422, detail="Order list must include every course exactly once")
     for position, course_id in enumerate(payload.ids):
-        await database.courses.update_one({"course_id": course_id}, {"$set": {"sort_order": position, "updated_at": _now()}})
+        await database.courses.update_one(
+            {"course_id": course_id},
+            {"$set": {"sort_order": position, "display_order": position, "updated_at": _now()}},
+        )
     return {"ordered_ids": payload.ids}
 
 
@@ -304,18 +430,28 @@ async def create_subject(course_id: str, payload: SubjectInput, request: Request
     database = request.app.state.database
     if not await database.courses.find_one({"course_id": course_id}):
         raise HTTPException(status_code=404, detail="Course not found")
-    values = payload.model_dump(exclude_unset=True)
-    if not values.get("name"):
-        raise HTTPException(status_code=422, detail="Subject name is required")
+    values = _apply_display_order(payload.model_dump(exclude_unset=True))
+    values["name"] = (values.get("name") or "").strip()
+    await _ensure_unique_name(database, "subjects", "course_id", course_id, values["name"], "subject_id", field_label="Subject name")
+    values["subject_code"] = (values.get("subject_code") or "").strip()
+    if values["subject_code"]:
+        await _ensure_unique_name(
+            database, "subjects", "course_id", course_id, values["subject_code"], "subject_id",
+            field_label="Subject code", record_field="subject_code",
+        )
     await _check_thumbnail(database, values)
     now = _now()
+    display_order = values.get("sort_order", await database.subjects.count_documents({"course_id": course_id}))
     record = {
         "subject_id": uuid.uuid4().hex,
         "course_id": course_id,
         "name": values["name"],
+        "subject_code": values["subject_code"],
         "description": values.get("description", ""),
         "visibility": values.get("visibility", "public"),
-        "sort_order": values.get("sort_order", await database.subjects.count_documents({"course_id": course_id})),
+        "status": values.get("status", "active"),
+        "sort_order": display_order,
+        "display_order": display_order,
         "thumbnail_file_id": values.get("thumbnail_file_id"),
         "announcement": values.get("announcement", ""),
         "created_by": admin["telegram_user_id"],
@@ -327,12 +463,33 @@ async def create_subject(course_id: str, payload: SubjectInput, request: Request
 
 
 @admin_router.get("/courses/{course_id}/subjects")
-async def list_subjects(course_id: str, request: Request):
+async def list_subjects(course_id: str, request: Request, q: str = "", status: str = "", limit: int = 100, offset: int = 0):
     await require_admin(request, "courses.view")
     if not await request.app.state.database.courses.find_one({"course_id": course_id}):
         raise HTTPException(status_code=404, detail="Course not found")
-    cursor = request.app.state.database.subjects.find({"course_id": course_id}).sort("sort_order", 1)
-    return {"subjects": [_document(record) async for record in cursor]}
+    query = {"course_id": course_id}
+    if status:
+        if status not in {"active", "disabled", "archived"}:
+            raise HTTPException(status_code=422, detail="Invalid subject status")
+        if status == "active":
+            query["$and"] = [{"$or": [{"status": "active"}, {"status": {"$exists": False}}]}]
+        else:
+            query["status"] = status
+    if q.strip():
+        term = {"$regex": re.escape(q.strip()[:100]), "$options": "i"}
+        search_query = {"$or": [{"name": term}, {"subject_code": term}, {"description": term}]}
+        if "$and" in query:
+            query["$and"].append(search_query)
+        else:
+            query.update(search_query)
+    database = request.app.state.database
+    page_size = min(max(limit, 1), 500)
+    page_offset = max(offset, 0)
+    cursor = database.subjects.find(query).sort("sort_order", 1).skip(page_offset).limit(page_size)
+    subjects = [_display_order(record) async for record in cursor]
+    for subject in subjects:
+        subject["chapter_count"] = await database.chapters.count_documents({"subject_id": subject["subject_id"]})
+    return {"subjects": [_document(record) for record in subjects], "total": await database.subjects.count_documents(query), "offset": page_offset, "limit": page_size}
 
 
 @admin_router.patch("/subjects/{subject_id}")
@@ -342,7 +499,23 @@ async def update_subject(subject_id: str, payload: SubjectInput, request: Reques
     record = await database.subjects.find_one({"subject_id": subject_id})
     if not record:
         raise HTTPException(status_code=404, detail="Subject not found")
-    values = payload.model_dump(exclude_unset=True, exclude_none=True)
+    values = payload.model_dump(exclude_unset=True)
+    values = {key: value for key, value in values.items() if value is not None or key == "thumbnail_file_id"}
+    values = _apply_display_order(values)
+    if "name" in values:
+        if not values["name"].strip():
+            raise HTTPException(status_code=422, detail="Subject name is required")
+        values["name"] = values["name"].strip()
+        await _ensure_unique_name(database, "subjects", "course_id", record["course_id"], values["name"], "subject_id", subject_id, "Subject name")
+    if "subject_code" in values:
+        values["subject_code"] = values["subject_code"].strip()
+        if values["subject_code"]:
+            await _ensure_unique_name(
+                database, "subjects", "course_id", record["course_id"], values["subject_code"], "subject_id",
+                subject_id, "Subject code", "subject_code",
+            )
+    if "sort_order" in values:
+        values["display_order"] = values["sort_order"]
     await _check_thumbnail(database, values)
     if values:
         values["updated_at"] = _now()
@@ -378,17 +551,25 @@ async def create_chapter(subject_id: str, payload: ChapterInput, request: Reques
     database = request.app.state.database
     if not await database.subjects.find_one({"subject_id": subject_id}):
         raise HTTPException(status_code=404, detail="Subject not found")
-    values = payload.model_dump(exclude_unset=True)
-    if not values.get("name"):
-        raise HTTPException(status_code=422, detail="Chapter name is required")
+    values = _apply_display_order(payload.model_dump(exclude_unset=True))
+    values["name"] = (values.get("name") or "").strip()
+    await _ensure_unique_name(database, "chapters", "subject_id", subject_id, values["name"], "chapter_id", field_label="Chapter name")
+    chapter_number = (values.get("chapter_number") or "").strip()
+    if chapter_number:
+        if await database.chapters.find_one({"subject_id": subject_id, "chapter_number": chapter_number}):
+            raise HTTPException(status_code=409, detail="A chapter with this number already exists in this subject")
     await _check_thumbnail(database, values)
     now = _now()
+    display_order = values.get("sort_order", await database.chapters.count_documents({"subject_id": subject_id}))
     record = {
         "chapter_id": uuid.uuid4().hex,
         "subject_id": subject_id,
+        "chapter_number": chapter_number,
         "name": values["name"],
         "description": values.get("description", ""),
-        "sort_order": values.get("sort_order", await database.chapters.count_documents({"subject_id": subject_id})),
+        "status": values.get("status", "active"),
+        "sort_order": display_order,
+        "display_order": display_order,
         "visible": values.get("visible", True),
         "is_free": values.get("is_free", True),
         "allowed_user_ids": values.get("allowed_user_ids", []),
@@ -402,19 +583,60 @@ async def create_chapter(subject_id: str, payload: ChapterInput, request: Reques
 
 
 @admin_router.get("/subjects/{subject_id}/chapters")
-async def list_chapters(subject_id: str, request: Request):
+async def list_chapters(subject_id: str, request: Request, q: str = "", status: str = "", limit: int = 500, offset: int = 0):
     await require_admin(request, "courses.view")
-    cursor = request.app.state.database.chapters.find({"subject_id": subject_id}).sort("sort_order", 1)
-    return {"chapters": [_document(record) async for record in cursor]}
+    if not await request.app.state.database.subjects.find_one({"subject_id": subject_id}):
+        raise HTTPException(status_code=404, detail="Subject not found")
+    query = {"subject_id": subject_id}
+    if status:
+        if status not in {"active", "disabled", "archived"}:
+            raise HTTPException(status_code=422, detail="Invalid chapter status")
+        if status == "active":
+            query["$and"] = [{"$or": [{"status": "active"}, {"status": {"$exists": False}}]}]
+        else:
+            query["status"] = status
+    if q.strip():
+        term = {"$regex": re.escape(q.strip()[:100]), "$options": "i"}
+        search_query = {"$or": [{"name": term}, {"chapter_number": term}, {"description": term}]}
+        if "$and" in query:
+            query["$and"].append(search_query)
+        else:
+            query.update(search_query)
+    database = request.app.state.database
+    page_size = min(max(limit, 1), 1000)
+    page_offset = max(offset, 0)
+    cursor = database.chapters.find(query).sort("sort_order", 1).skip(page_offset).limit(page_size)
+    chapters = [_display_order(record) async for record in cursor]
+    for chapter in chapters:
+        chapter["content_count"] = await database.contents.count_documents({"chapter_id": chapter["chapter_id"]})
+    return {"chapters": [_document(record) for record in chapters], "total": await database.chapters.count_documents(query), "offset": page_offset, "limit": page_size}
 
 
 @admin_router.patch("/chapters/{chapter_id}")
 async def update_chapter(chapter_id: str, payload: ChapterInput, request: Request):
     await require_admin(request, "chapters.manage")
     database = request.app.state.database
-    if not await database.chapters.find_one({"chapter_id": chapter_id}):
+    current = await database.chapters.find_one({"chapter_id": chapter_id})
+    if not current:
         raise HTTPException(status_code=404, detail="Chapter not found")
-    values = payload.model_dump(exclude_unset=True, exclude_none=True)
+    values = payload.model_dump(exclude_unset=True)
+    values = {key: value for key, value in values.items() if value is not None or key == "thumbnail_file_id"}
+    values = _apply_display_order(values)
+    if "name" in values:
+        if not values["name"].strip():
+            raise HTTPException(status_code=422, detail="Chapter name is required")
+        values["name"] = values["name"].strip()
+        await _ensure_unique_name(database, "chapters", "subject_id", current["subject_id"], values["name"], "chapter_id", chapter_id, "Chapter name")
+    if "chapter_number" in values:
+        values["chapter_number"] = values["chapter_number"].strip()
+        if values["chapter_number"] and await database.chapters.find_one({
+            "subject_id": current["subject_id"],
+            "chapter_number": values["chapter_number"],
+            "chapter_id": {"$ne": chapter_id},
+        }):
+            raise HTTPException(status_code=409, detail="A chapter with this number already exists in this subject")
+    if "sort_order" in values:
+        values["display_order"] = values["sort_order"]
     await _check_thumbnail(database, values)
     if values:
         values["updated_at"] = _now()
@@ -657,9 +879,10 @@ async def public_courses(request: Request, q: str = "", limit: int = 50, offset:
         "$or": [{"allowed_user_ids": {"$exists": False}}, {"allowed_user_ids": []}],
     }
     if q.strip():
-        query["name"] = {"$regex": re.escape(q.strip()[:100]), "$options": "i"}
+        term = {"$regex": re.escape(q.strip()[:100]), "$options": "i"}
+        query["$and"] = [{"$or": [{"name": term}, {"short_name": term}, {"description": term}, {"category": term}, {"attempt": term}]}]
     cursor = request.app.state.database.courses.find(query).sort("sort_order", 1).skip(max(0, offset)).limit(min(max(limit, 1), 100))
-    return {"courses": [_document(item) async for item in cursor]}
+    return {"courses": [_document(_display_order(item)) async for item in cursor]}
 
 
 @public_router.get("/courses/{course_id}/subjects")
@@ -667,19 +890,31 @@ async def public_subjects(course_id: str, request: Request):
     course = await request.app.state.database.courses.find_one({"course_id": course_id, "status": "published", "visibility": "public"})
     if not course or course.get("allowed_user_ids"):
         raise HTTPException(status_code=404, detail="Course not found")
-    cursor = request.app.state.database.subjects.find({"course_id": course_id, "visibility": "public"}).sort("sort_order", 1)
+    cursor = request.app.state.database.subjects.find({
+        "course_id": course_id,
+        "visibility": "public",
+        "$or": [{"status": "active"}, {"status": {"$exists": False}}],
+    }).sort("sort_order", 1)
     return {"subjects": [_document(item) async for item in cursor]}
 
 
 @public_router.get("/subjects/{subject_id}/chapters")
 async def public_chapters(subject_id: str, request: Request):
-    subject = await request.app.state.database.subjects.find_one({"subject_id": subject_id, "visibility": "public"})
+    subject = await request.app.state.database.subjects.find_one({
+        "subject_id": subject_id,
+        "visibility": "public",
+        "$or": [{"status": "active"}, {"status": {"$exists": False}}],
+    })
     if not subject:
         raise HTTPException(status_code=404, detail="Subject not found")
     course = await request.app.state.database.courses.find_one({"course_id": subject["course_id"], "status": "published", "visibility": "public"})
     if not course or course.get("allowed_user_ids"):
         raise HTTPException(status_code=404, detail="Course not found")
-    cursor = request.app.state.database.chapters.find({"subject_id": subject_id, "visible": True}).sort("sort_order", 1)
+    cursor = request.app.state.database.chapters.find({
+        "subject_id": subject_id,
+        "visible": True,
+        "$or": [{"status": "active"}, {"status": {"$exists": False}}],
+    }).sort("sort_order", 1)
     chapters = [item async for item in cursor if item.get("is_free", True) and not item.get("allowed_user_ids")]
     return {"chapters": [_document(item) for item in chapters]}
 
@@ -687,10 +922,19 @@ async def public_chapters(subject_id: str, request: Request):
 @public_router.get("/chapters/{chapter_id}/contents")
 async def public_contents(chapter_id: str, request: Request):
     database = request.app.state.database
-    chapter = await database.chapters.find_one({"chapter_id": chapter_id, "visible": True, "is_free": True})
+    chapter = await database.chapters.find_one({
+        "chapter_id": chapter_id,
+        "visible": True,
+        "is_free": True,
+        "$or": [{"status": "active"}, {"status": {"$exists": False}}],
+    })
     if not chapter:
         raise HTTPException(status_code=404, detail="Chapter not found")
-    subject = await database.subjects.find_one({"subject_id": chapter["subject_id"], "visibility": "public"})
+    subject = await database.subjects.find_one({
+        "subject_id": chapter["subject_id"],
+        "visibility": "public",
+        "$or": [{"status": "active"}, {"status": {"$exists": False}}],
+    })
     course = await database.courses.find_one({"course_id": subject.get("course_id") if subject else None, "status": "published", "visibility": "public"}) if subject else None
     if not course or course.get("allowed_user_ids"):
         raise HTTPException(status_code=404, detail="Chapter not found")
