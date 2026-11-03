@@ -1,10 +1,12 @@
 import asyncio
+import re
 from datetime import datetime, timedelta, timezone
 
 import httpx
+import pytest
 
-from app.main import MetadataCache, SlidingLimiter, app
-from app.security import hash_api_key
+from app.main import START_COMMAND_PATTERN, MetadataCache, SlidingLimiter, app, configure_bot_commands, settings, upload_confirmation, validate_public_base_url
+from app.security import create_owner_playback_url, derive_admin_token, derive_playback_secret, hash_api_key
 
 
 class FakeCollection:
@@ -57,10 +59,12 @@ def configured_app(key_record):
     }])
     app.state.database.usage_statistics = FakeCollection()
     app.state.database.streaming_sessions = FakeCollection()
+    app.state.database.system_settings = FakeCollection()
     app.state.limiter = SlidingLimiter()
     app.state.metadata_cache = MetadataCache(15)
     app.state.stream_semaphore = asyncio.Semaphore(2)
     app.state.storage = FakeStorage()
+    app.state.mtproto_available = True
 
 
 def make_key(**overrides):
@@ -114,6 +118,47 @@ def test_expired_and_revoked_api_keys_are_rejected():
     asyncio.run(run())
 
 
+def test_owner_signed_stream_url_works_and_is_owner_scoped():
+    async def run():
+        configured_app(make_key())
+        expires = int(datetime.now(timezone.utc).timestamp()) + 60
+        url = create_owner_playback_url(
+            "file-1", 42, "http://test", expires, derive_playback_secret(settings.api_hash, settings.bot_token)
+        )
+        path, query = url.removeprefix("http://test").split("?", 1)
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            response = await client.get(f"{path}?{query}", headers={"Range": "bytes=1-3"})
+            other_owner_url = create_owner_playback_url(
+                "file-1", 7, "http://test", expires, derive_playback_secret(settings.api_hash, settings.bot_token)
+            )
+            other_path, other_query = other_owner_url.removeprefix("http://test").split("?", 1)
+            forbidden = await client.get(f"{other_path}?{other_query}")
+        assert response.status_code == 206
+        assert response.content == b"123"
+        assert forbidden.status_code == 403
+
+    asyncio.run(run())
+
+
+def test_public_base_url_requires_https_outside_localhost():
+    assert validate_public_base_url("https://stream.example.com/") == "https://stream.example.com"
+    assert validate_public_base_url("http://localhost:8000") == "http://localhost:8000"
+    with pytest.raises(Exception):
+        validate_public_base_url("http://stream.example.com")
+
+
+def test_upload_confirmation_includes_signed_stream_url():
+    stream_url = "https://stream.example.com/api/v1/stream/file-1?owner=42&expires=9999999999&sig=signature"
+    record = {"filename": "lesson.mp4", "file_size": 10, "file_id": "file-1"}
+
+    message = upload_confirmation(record, stream_url, "https://stream.example.com")
+
+    assert stream_url in message
+    assert "expires in 1 hour" in message
+    assert "Set the deployed HTTPS origin" not in message
+
+
 def test_admin_dashboard_page_is_served():
     async def run():
         transport = httpx.ASGITransport(app=app)
@@ -122,5 +167,86 @@ def test_admin_dashboard_page_is_served():
         assert response.status_code == 200
         assert "Storage dashboard" in response.text
         assert "Create scoped API key" in response.text
+        assert "Public playback URL" in response.text
+        assert 'id="video-player"' in response.text
+        assert 'id="playback-speed"' in response.text
+
+    asyncio.run(run())
+
+
+def test_root_redirects_to_admin_dashboard():
+    async def run():
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test", follow_redirects=False) as client:
+            response = await client.get("/")
+        assert response.status_code == 307
+        assert response.headers["location"] == "/admin"
+
+    asyncio.run(run())
+
+
+def test_start_command_matches_plain_mention_and_deep_link_payload():
+    pattern = re.compile(START_COMMAND_PATTERN)
+    assert pattern.match("/start")
+    assert pattern.match("/start@hr_stream_bot")
+    assert pattern.match("/start course_123")
+
+
+def test_telegram_command_menu_is_registered():
+    class FakeBot:
+        async def __call__(self, request):
+            self.request = request
+
+    async def run():
+        bot = FakeBot()
+        await configure_bot_commands(bot)
+        return bot.request
+
+    request = asyncio.run(run())
+    assert {command.command for command in request.commands} == {
+        "start", "help", "upload", "mystorage", "search", "delete", "stats", "cancel",
+        "login", "logout", "admin_token",
+    }
+
+
+def test_admin_can_save_public_playback_origin():
+    async def run():
+        configured_app(make_key())
+        headers = {"X-Admin-Token": derive_admin_token(settings.bot_token, settings.admin_id)}
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            saved = await client.put(
+                "/api/v1/admin/settings",
+                headers=headers,
+                json={"public_base_url": "https://stream.example.com/"},
+            )
+            fetched = await client.get("/api/v1/admin/settings", headers=headers)
+            rejected = await client.put(
+                "/api/v1/admin/settings",
+                headers=headers,
+                json={"public_base_url": "http://stream.example.com"},
+            )
+        assert saved.status_code == 200
+        assert saved.json()["public_base_url"] == "https://stream.example.com"
+        assert fetched.json()["public_base_url"] == "https://stream.example.com"
+        assert rejected.status_code == 422
+
+    asyncio.run(run())
+
+
+def test_admin_player_url_is_signed_and_requires_admin_token():
+    async def run():
+        configured_app(make_key())
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            denied = await client.post("/api/v1/admin/playback/file-1")
+            issued = await client.post(
+                "/api/v1/admin/playback/file-1",
+                headers={"X-Admin-Token": derive_admin_token(settings.bot_token, settings.admin_id)},
+            )
+        assert denied.status_code == 401
+        assert issued.status_code == 200
+        assert "owner=42" in issued.json()["url"]
+        assert issued.json()["mime_type"] == "video/mp4"
 
     asyncio.run(run())

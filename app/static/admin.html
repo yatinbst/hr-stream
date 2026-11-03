@@ -74,6 +74,21 @@
     .reveal { display: none; margin-top: 14px; padding: 12px; background: #eff5dd; border-left: 3px solid var(--teal); overflow-wrap: anywhere; }
     .reveal.visible { display: block; }
     .reveal code { font-size: 12px; user-select: all; }
+    .player-dialog { width: min(1040px, calc(100vw - 28px)); max-width: none; max-height: calc(100dvh - 28px); padding: 0; overflow: auto; border: 1px solid #465958; border-radius: 6px; background: #142323; color: #f5faf7; box-shadow: 0 24px 80px rgba(0, 0, 0, .35); }
+    .player-dialog::backdrop { background: rgba(8, 21, 21, .78); backdrop-filter: blur(4px); }
+    .player-head, .player-foot { display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 14px 18px; }
+    .player-head { border-bottom: 1px solid #344746; }
+    .player-head h2 { overflow-wrap: anywhere; color: white; }
+    .player-kicker { color: #b7cfbd; font-size: 10px; font-weight: 700; text-transform: uppercase; }
+    .player-stage { position: relative; background: #050909; }
+    .player-video { display: block; width: 100%; max-height: min(68dvh, 680px); aspect-ratio: 16 / 9; background: #050909; object-fit: contain; }
+    .player-state { min-height: 34px; padding: 8px 18px; color: #c3d1ca; font-size: 12px; }
+    .player-state.error { color: #ffb8a9; }
+    .player-foot { flex-wrap: wrap; border-top: 1px solid #344746; color: #c3d1ca; font-size: 12px; }
+    .player-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+    .player-actions label { display: flex; align-items: center; gap: 8px; }
+    .player-actions select { width: auto; min-height: 34px; border-color: #506460; background: #223635; color: white; }
+    .player-dialog .button.secondary { border-color: #60716d; background: transparent; color: white; }
     .login { display: flex; gap: 8px; align-items: center; }
     .login input { width: min(320px, 42vw); min-height: 34px; border: 1px solid #526665; background: #243a39; color: white; }
     .login input::placeholder { color: #b7c5c1; }
@@ -92,6 +107,10 @@
       .key-form { grid-template-columns: 1fr; }
       .span-2 { grid-column: auto; }
       .section-head { align-items: flex-start; }
+      .player-head, .player-foot { align-items: flex-start; flex-direction: column; }
+      .player-actions { width: 100%; }
+      .player-actions .button { flex: 1; }
+      .player-video { max-height: 56dvh; }
     }
   </style>
 </head>
@@ -139,10 +158,21 @@
           <div class="table-wrap"><table><thead><tr><th>Telegram ID</th><th>Username</th><th>Created</th><th>Last seen</th></tr></thead><tbody id="users-body"><tr><td class="empty" colspan="4">Connect to load users.</td></tr></tbody></table></div>
         </section>
       </div>
-      <aside class="section">
-        <div class="section-head"><h2>Create scoped API key</h2></div>
-        <div class="section-body">
-          <form id="key-form" class="key-form">
+      <aside class="stack">
+        <section class="section">
+          <div class="section-head"><h2>Public playback URL</h2></div>
+          <div class="section-body">
+            <form id="public-url-form">
+              <div class="field"><label for="public-base-url">Service HTTPS origin</label><input id="public-base-url" type="url" required placeholder="https://stream.example.com"></div>
+              <button class="button" type="submit">Save public URL</button>
+              <p class="notice">Used in signed stream links sent after uploads. HTTPS is required except for localhost.</p>
+            </form>
+          </div>
+        </section>
+        <section class="section">
+          <div class="section-head"><h2>Create scoped API key</h2></div>
+          <div class="section-body">
+            <form id="key-form" class="key-form">
             <div class="field span-2"><label for="key-name">Key name</label><input id="key-name" maxlength="80" required placeholder="Web player"></div>
             <div class="field span-2"><label for="owner-id">Telegram owner ID</label><input id="owner-id" type="number" step="1" required placeholder="123456789"></div>
             <div class="field"><label for="key-limit">Requests per minute</label><input id="key-limit" type="number" min="1" max="10000" value="60" required></div>
@@ -150,14 +180,39 @@
             <div class="field span-2"><label for="key-domains">Allowed domains</label><input id="key-domains" placeholder="example.com, player.example.com"></div>
             <div class="field span-2"><label>Permissions</label><div class="checks"><label><input type="checkbox" name="permission" value="read" checked> Read</label><label><input type="checkbox" name="permission" value="stream" checked> Stream</label></div></div>
             <div class="span-2"><button class="button" type="submit">Create API key</button><p class="notice">The generated key is shown once. Scope it to the intended Telegram user.</p><div class="reveal" id="key-reveal" aria-live="polite"></div></div>
-          </form>
-        </div>
+            </form>
+          </div>
+        </section>
       </aside>
     </div>
   </main>
+  <dialog class="player-dialog" id="player-dialog" aria-labelledby="player-title">
+    <div>
+      <header class="player-head">
+        <div><div class="player-kicker">Telegram stream</div><h2 id="player-title">Video player</h2></div>
+        <button class="button secondary" id="close-player" type="button">Close</button>
+      </header>
+      <div class="player-stage">
+        <video class="player-video" id="video-player" controls playsinline preload="metadata"></video>
+        <div class="player-state" id="player-state" role="status" aria-live="polite">Select a file to begin.</div>
+      </div>
+      <footer class="player-foot">
+        <span id="player-meta"></span>
+        <div class="player-actions">
+          <label for="playback-speed">Speed<select id="playback-speed" aria-label="Playback speed"><option value="0.75">0.75x</option><option value="1" selected>1x</option><option value="1.25">1.25x</option><option value="1.5">1.5x</option><option value="2">2x</option></select></label>
+          <button class="button secondary" id="copy-stream-url" type="button" disabled>Copy stream URL</button>
+        </div>
+      </footer>
+    </div>
+  </dialog>
   <script>
     const tokenField = document.querySelector("#admin-token");
     const statusLine = document.querySelector("#status");
+    const playerDialog = document.querySelector("#player-dialog");
+    const videoPlayer = document.querySelector("#video-player");
+    const playerState = document.querySelector("#player-state");
+    let activeStreamUrl = "";
+    let playerRequest = 0;
     const number = value => new Intl.NumberFormat().format(value || 0);
     const bytes = value => {
       if (!value) return "0 B";
@@ -174,12 +229,51 @@
       return response.status === 204 ? null : response.json();
     }
     function showStatus(message, error = false) { statusLine.textContent = message; statusLine.classList.toggle("notice", error); }
+    async function openPlayer(file) {
+      const requestId = ++playerRequest;
+      videoPlayer.pause(); videoPlayer.removeAttribute("src"); videoPlayer.load();
+      document.querySelector("#player-title").textContent = file.filename;
+      document.querySelector("#player-meta").textContent = `${bytes(file.file_size)} · ${file.mime_type}`;
+      document.querySelector("#copy-stream-url").disabled = true;
+      playerState.classList.remove("error"); playerState.textContent = "Preparing secure stream...";
+      playerDialog.showModal();
+      try {
+        const result = await api(`/api/v1/admin/playback/${encodeURIComponent(file.file_id)}`, { method: "POST" });
+        if (requestId !== playerRequest || !playerDialog.open) return;
+        activeStreamUrl = result.url;
+        videoPlayer.src = activeStreamUrl;
+        videoPlayer.preload = "auto";
+        videoPlayer.load();
+        document.querySelector("#copy-stream-url").disabled = false;
+        playerState.textContent = "Stream ready. Seeking uses HTTP byte ranges.";
+        videoPlayer.play().catch(() => { playerState.textContent = "Stream ready. Press play to start."; });
+      } catch (error) {
+        if (requestId === playerRequest && playerDialog.open) {
+          playerState.classList.add("error"); playerState.textContent = error.message;
+        }
+      }
+    }
+    videoPlayer.addEventListener("waiting", () => { playerState.textContent = "Buffering from Telegram..."; });
+    videoPlayer.addEventListener("playing", () => { playerState.textContent = "Streaming"; playerState.classList.remove("error"); });
+    videoPlayer.addEventListener("canplay", () => { if (videoPlayer.paused) playerState.textContent = "Stream ready. Press play to start."; });
+    videoPlayer.addEventListener("error", () => {
+      if (videoPlayer.currentSrc) { playerState.classList.add("error"); playerState.textContent = "Playback failed. Refresh the file list and try again."; }
+    });
+    document.querySelector("#playback-speed").addEventListener("change", event => { videoPlayer.playbackRate = Number(event.target.value); });
+    document.querySelector("#copy-stream-url").addEventListener("click", async () => {
+      try { await navigator.clipboard.writeText(activeStreamUrl); playerState.textContent = "Signed stream URL copied."; }
+      catch { playerState.textContent = "Clipboard unavailable in this browser context."; }
+    });
+    document.querySelector("#close-player").addEventListener("click", () => playerDialog.close());
+    playerDialog.addEventListener("close", () => {
+      playerRequest++; videoPlayer.pause(); videoPlayer.removeAttribute("src"); videoPlayer.load(); activeStreamUrl = "";
+    });
     async function loadDashboard() {
       showStatus("Loading dashboard...");
       try {
-        const [stats, files, keys, uploads, users] = await Promise.all([
+        const [stats, files, keys, uploads, users, settings] = await Promise.all([
           api("/api/v1/admin/dashboard"), api("/api/v1/admin/files"), api("/api/v1/admin/api-keys"),
-          api("/api/v1/admin/upload-history"), api("/api/v1/admin/users")
+          api("/api/v1/admin/upload-history"), api("/api/v1/admin/users"), api("/api/v1/admin/settings")
         ]);
         document.querySelector("#users-total").textContent = number(stats.users);
         document.querySelector("#files-total").textContent = number(stats.files);
@@ -187,6 +281,7 @@
         document.querySelector("#bandwidth-total").textContent = bytes(stats.bandwidth_served_bytes);
         document.querySelector("#streams-total").textContent = number(stats.active_streams);
         document.querySelector("#requests-total").textContent = number(stats.api_requests);
+        document.querySelector("#public-base-url").value = settings.public_base_url;
         renderFiles(files.files || []); renderKeys(keys.api_keys || []); renderUploads(uploads.uploads || []); renderUsers(users.users || []);
         document.querySelector("#connection").textContent = "Connected";
         showStatus(`Updated ${new Date().toLocaleTimeString()}`);
@@ -201,9 +296,14 @@
       body.replaceChildren();
       for (const file of files) {
         const row = body.insertRow(); cell(row, `${file.filename} · ${file.file_id}`); cell(row, bytes(file.file_size)); cell(row, date(file.uploaded_at));
-        const action = cell(row, ""); const button = document.createElement("button"); button.className = "button danger small"; button.textContent = "Delete";
-        button.onclick = async () => { if (!confirm(`Delete ${file.filename} from Telegram storage?`)) return; try { await api(`/api/v1/admin/files/${encodeURIComponent(file.file_id)}`, { method: "DELETE" }); await loadDashboard(); } catch (error) { showStatus(error.message, true); } };
-        action.append(button);
+        const action = cell(row, ""); const controls = document.createElement("div"); controls.className = "actions";
+        if (file.mime_type.startsWith("video/")) {
+          const play = document.createElement("button"); play.className = "button small"; play.textContent = "Play";
+          play.setAttribute("aria-label", `Play ${file.filename}`); play.onclick = () => openPlayer(file); controls.append(play);
+        }
+        const remove = document.createElement("button"); remove.className = "button danger small"; remove.textContent = "Delete";
+        remove.onclick = async () => { if (!confirm(`Delete ${file.filename} from Telegram storage?`)) return; try { await api(`/api/v1/admin/files/${encodeURIComponent(file.file_id)}`, { method: "DELETE" }); await loadDashboard(); } catch (error) { showStatus(error.message, true); } };
+        controls.append(remove); action.append(controls);
       }
     }
     function renderKeys(keys) {
@@ -246,6 +346,15 @@
     });
     document.querySelector("#logout").addEventListener("click", () => { sessionStorage.removeItem("hr-admin-token"); document.querySelector("#logout").classList.add("hidden"); document.querySelector("#connection").textContent = "Not connected"; showStatus("Disconnected."); });
     document.querySelector("#refresh").addEventListener("click", loadDashboard);
+    document.querySelector("#public-url-form").addEventListener("submit", async event => {
+      event.preventDefault();
+      const public_base_url = document.querySelector("#public-base-url").value;
+      try {
+        const result = await api("/api/v1/admin/settings", { method: "PUT", body: JSON.stringify({ public_base_url }) });
+        document.querySelector("#public-base-url").value = result.public_base_url;
+        showStatus("Public playback URL saved.");
+      } catch (error) { showStatus(error.message, true); }
+    });
     document.querySelector("#key-form").addEventListener("submit", async event => {
       event.preventDefault();
       const permissions = [...document.querySelectorAll('input[name="permission"]:checked')].map(input => input.value);

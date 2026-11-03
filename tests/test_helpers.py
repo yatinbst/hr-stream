@@ -5,7 +5,7 @@ from fastapi import HTTPException
 
 from app.main import _check_file_access
 from app.ranges import InvalidRange, parse_range_header
-from app.security import generate_api_key, hash_api_key, sign_playback, verify_playback
+from app.security import create_owner_playback_url, generate_api_key, hash_api_key, sign_playback, verify_playback
 
 
 @pytest.mark.parametrize(
@@ -48,6 +48,16 @@ def test_signed_playback_expires_and_is_bound_to_file_and_key():
     assert not verify_playback("file-2", "key-1", expiry, signature, "secret")
     assert not verify_playback("file-1", "key-2", expiry, signature, "secret")
     assert not verify_playback("file-1", "key-1", int(time.time()) - 1, signature, "secret")
+
+
+def test_owner_playback_url_is_expiring_and_scoped():
+    expires = int(time.time()) + 60
+    url = create_owner_playback_url("file-1", 42, "https://stream.example", expires, "secret")
+    assert url.startswith("https://stream.example/api/v1/stream/file-1?")
+    assert "owner=42" in url
+    signature = url.split("sig=", 1)[1]
+    assert verify_playback("file-1", "owner:42", expires, signature, "secret")
+    assert not verify_playback("file-1", "owner:7", expires, signature, "secret")
 
 
 def test_file_access_is_limited_by_owner_and_file_ids():

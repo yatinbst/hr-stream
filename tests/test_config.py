@@ -54,6 +54,12 @@ def test_non_integer_ids_fail_clearly(monkeypatch):
         Settings.from_environment()
 
 
+def test_mtproto_validation_does_not_require_mongo_or_bot_settings():
+    settings = Settings(12345, "api-hash", "", 0, "", 0)
+
+    settings.validate_mtproto()
+
+
 def test_session_directory_is_created_with_private_permissions(monkeypatch, tmp_path):
     monkeypatch.setenv("HOME", os.fspath(tmp_path))
     settings = Settings(12345, "hash", "bot", 42, "mongodb://localhost/db", -100123)

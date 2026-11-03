@@ -3,6 +3,7 @@ import logging
 import mimetypes
 import uuid
 from datetime import datetime, timezone
+from pathlib import Path
 
 from telethon import TelegramClient, errors
 
@@ -10,13 +11,13 @@ logger = logging.getLogger(__name__)
 
 
 class TelegramStorage:
-    def __init__(self, upload_client: TelegramClient, read_client: TelegramClient, storage_channel: int, max_upload_bytes: int):
-        self.upload_client = upload_client
-        self.read_client = read_client
+    def __init__(self, bot_client: TelegramClient, mtproto_client: TelegramClient, storage_channel: int, max_upload_bytes: int):
+        self.bot_client = bot_client
+        self.mtproto_client = mtproto_client
         self.storage_channel = storage_channel
         self.max_upload_bytes = max_upload_bytes
 
-    async def store_message(self, message, owner_id: int, progress_callback=None) -> dict:
+    async def store_message(self, message, owner_id: int) -> dict:
         media = message.media
         document = getattr(message, "document", None)
         photo = getattr(message, "photo", None)
@@ -29,21 +30,26 @@ class TelegramStorage:
         size = int(getattr(document, "size", 0) or 0)
         if size > self.max_upload_bytes:
             raise ValueError(f"This file exceeds the configured upload limit of {self.max_upload_bytes} bytes.")
-        mime_type = getattr(document, "mime_type", None) or mimetypes.guess_type(filename)[0] or "application/octet-stream"
+        mime_type = getattr(document, "mime_type", None) or ("image/jpeg" if photo else None)
+        mime_type = mime_type or mimetypes.guess_type(filename)[0] or "application/octet-stream"
+        filename = Path(filename).name
+        if not Path(filename).suffix:
+            filename += mimetypes.guess_extension(mime_type) or ""
 
         existing = await self._find_duplicate(owner_id, filename, size, mime_type)
         if existing:
             return existing
 
         attempts = 0
+        source_message = message
         while True:
             try:
-                stored = await self.upload_client.send_file(
+                stored = await self.bot_client.send_file(
                     self.storage_channel,
-                    media,
+                    source_message.media,
                     caption=f"hr-stream:{owner_id}:{filename}",
-                    progress_callback=progress_callback,
                     force_document=bool(document),
+                    supports_streaming=mime_type.startswith("video/"),
                 )
                 break
             except errors.FloodWaitError as exc:
@@ -57,6 +63,14 @@ class TelegramStorage:
                 if attempts > 3:
                     raise
                 await asyncio.sleep(min(2**attempts, 15))
+            except errors.RPCError as exc:
+                if type(exc).__name__ != "FileReferenceExpiredError" or attempts >= 3:
+                    raise
+                refreshed_message = await self.bot_client.get_messages(message.peer_id, ids=message.id)
+                if not refreshed_message or not refreshed_message.media:
+                    raise
+                source_message = refreshed_message
+                attempts += 1
 
         stored_document = getattr(stored, "document", None)
         stored_photo = getattr(stored, "photo", None)
@@ -92,12 +106,12 @@ class TelegramStorage:
         self._database = value
 
     async def iter_file(self, record: dict, offset: int, length: int, chunk_size: int):
-        message = await self.read_client.get_messages(record["chat_id"], ids=record["message_id"])
+        message = await self.mtproto_client.get_messages(record["chat_id"], ids=record["message_id"])
         if not message or not message.media:
             raise FileNotFoundError("The Telegram storage message no longer exists.")
         remaining = length
         try:
-            async for chunk in self.read_client.iter_download(
+            async for chunk in self.mtproto_client.iter_download(
                 message.document or message.photo,
                 offset=offset,
                 limit=length,

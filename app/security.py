@@ -2,6 +2,7 @@ import hashlib
 import hmac
 import secrets
 import time
+from urllib.parse import quote
 
 
 def derive_admin_token(bot_token: str, admin_id: int) -> str:
@@ -25,6 +26,15 @@ def hash_api_key(key: str) -> str:
 def sign_playback(file_id: str, key_id: str, expires_at: int, secret: str) -> str:
     payload = f"{file_id}:{key_id}:{expires_at}".encode("utf-8")
     return hmac.new(secret.encode("utf-8"), payload, hashlib.sha256).hexdigest()
+
+
+def create_owner_playback_url(file_id: str, owner_id: int, base_url: str, expires_at: int, secret: str) -> str:
+    owner_key = f"owner:{owner_id}"
+    signature = sign_playback(file_id, owner_key, expires_at, secret)
+    return (
+        f"{base_url.rstrip('/')}/api/v1/stream/{quote(file_id)}"
+        f"?owner={owner_id}&expires={expires_at}&sig={signature}"
+    )
 
 
 def verify_playback(file_id: str, key_id: str, expires_at: int, signature: str, secret: str) -> bool:

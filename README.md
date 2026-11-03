@@ -25,15 +25,17 @@ Copy `.env.example` to `.env` and fill in all six values. A blank local `.env` i
    pip install -r requirements.txt
    ```
 
-3. Run `python -m app.auth_setup` in a secure interactive terminal. On first authorization, Telethon prompts for the phone number, OTP, and (if enabled) 2FA password. It stores the user session in `~/.hr-stream/user.session` with private directory/file permissions. Do not copy it into the repository or expose it to the frontend. Re-running setup reuses an authorized session; normal service restarts do not request an OTP.
+3. Run `python -m app.auth_setup login` in a secure interactive terminal. On first authorization, Telethon prompts for the phone number, OTP, and (if enabled) 2FA password. It stores the user session in `~/.hr-stream/user.session` with private directory/file permissions. Do not copy it into the repository or expose it to the frontend. Re-running setup reuses an authorized session; normal service restarts do not request an OTP. To log out from a stopped service, run `python -m app.auth_setup logout`.
 4. Start the service with `uvicorn app.main:app --host 0.0.0.0 --port 8000`. Configure a persistent volume for `~/.hr-stream` on hosted deployments or the user session must be authorized again after the volume is lost.
-5. Open the bot and send `/start`, then send files. Commands include `/upload`, `/mystorage`, `/search`, `/delete`, `/stats`, and `/cancel`.
+5. Open the bot and send `/start`, then send files. Commands include `/upload`, `/mystorage`, `/search`, `/delete`, `/stats`, and `/cancel`. The configured admin can use `/login` to get secure terminal instructions and `/logout` to revoke the active MTProto user session. Phone, OTP, and 2FA prompts are never collected in bot chat.
 
-Both the bot and user account need access to the private storage channel. Upload limits remain subject to Telegram's current account/API restrictions; the service does not bypass them or promise unlimited storage, bandwidth, or concurrency.
+The bot needs permission to post in the private storage channel, and the user account needs permission to read and delete stored messages. Uploads reuse Telegram's existing media reference to copy the file from the incoming message into the storage channel server-side; the server does not download and upload a second copy. The application accepts media up to 2 GiB when Telegram permits it. Telegram's current account/API restrictions still apply; the service does not bypass them or promise unlimited storage, bandwidth, or concurrency.
 
 ## Admin And Playback
 
 The dashboard is served at `/admin`. In a private chat with the bot, the configured administrator sends `/admin_token`; the bot returns a token derived internally from `BOT_TOKEN` and `ADMIN_ID`. This avoids another environment variable. Enter that token in the dashboard. Do not share it. The admin token is never logged or stored in `.env`.
+
+Set **Public playback URL** in the dashboard to the deployed HTTPS origin. After each successful upload, the bot replies with an owner-scoped signed stream URL that expires after one hour. The default `http://localhost:8000` is for local testing only.
 
 Create an API key from the dashboard or `POST /api/v1/admin/api-keys`. Keys must be scoped to a Telegram `owner_id` or explicit `allowed_file_ids`; they can also have permissions, domain restrictions, request limits, and an expiration. Plaintext API keys are returned only at creation/regeneration and are stored as hashes.
 
@@ -45,7 +47,10 @@ Use the API key with `POST /api/v1/playback/{file_id}` to obtain a signed, expir
 - `GET|HEAD /api/v1/stream/{file_id}`: API-key or signed-URL playback with single byte-range support.
 - `GET /api/v1/info/{file_id}`, `GET /api/v1/files`: API key with `read` permission.
 - `POST /api/v1/playback/{file_id}`: API key with `stream` permission; creates a signed URL.
+- `POST /api/v1/admin/playback/{file_id}`: admin-only signed URL used by the built-in video player.
 - `/api/v1/admin/*`: dashboard metrics, files, users, upload history, and API-key management; requires the derived admin token in `X-Admin-Token`.
+
+In `/admin`, use **Play** on any stored video to open the built-in player. It uses HTML5 controls for pause and byte-range seeking, offers playback speeds from 0.75× to 2×, and clears the signed stream URL when the dialog closes.
 
 ## Deployment
 

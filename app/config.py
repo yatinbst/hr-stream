@@ -62,6 +62,17 @@ class Settings:
         if not self.mongo_db_url.startswith(("mongodb://", "mongodb+srv://")):
             raise ConfigurationError("MONGO_DB_URL must be a mongodb:// or mongodb+srv:// URI")
 
+    def validate_mtproto(self) -> None:
+        missing = []
+        if not self.api_id:
+            missing.append("API_ID")
+        if not self.api_hash:
+            missing.append("API_HASH")
+        if missing:
+            raise ConfigurationError("Missing required environment variables: " + ", ".join(missing))
+        if self.api_id < 1:
+            raise ConfigurationError("API_ID must be a positive integer")
+
     @property
     def session_directory(self) -> Path:
         return Path.home() / ".hr-stream"
@@ -79,12 +90,13 @@ class Settings:
         os.chmod(self.session_directory, 0o700)
 
 
-STREAM_CHUNK_SIZE = 262144
+STREAM_CHUNK_SIZE = 524288
 METADATA_CACHE_TTL_SECONDS = 15
 MAX_STREAMS = 100
 RATE_LIMIT_PER_MINUTE = 120
 MAX_UPLOAD_BYTES = 2 * 1024**3
 SIGNED_URL_TTL_SECONDS = 3600
+DEFAULT_PUBLIC_BASE_URL = "http://localhost:8000"
 
 
 @lru_cache

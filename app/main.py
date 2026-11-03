@@ -9,17 +9,18 @@ from collections import OrderedDict
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from urllib.parse import quote, urlparse
+from urllib.parse import quote, urlparse, urlsplit
 
 from fastapi import FastAPI, HTTPException, Request, Response
-from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, StreamingResponse
 from pydantic import BaseModel, Field
-from telethon import TelegramClient, events
+from telethon import TelegramClient, events, functions, types
 
 from app.config import (
     MAX_STREAMS,
     MAX_UPLOAD_BYTES,
     METADATA_CACHE_TTL_SECONDS,
+    DEFAULT_PUBLIC_BASE_URL,
     RATE_LIMIT_PER_MINUTE,
     SIGNED_URL_TTL_SECONDS,
     STREAM_CHUNK_SIZE,
@@ -30,6 +31,7 @@ from app.ranges import InvalidRange, parse_range_header
 from app.security import (
     derive_admin_token,
     derive_playback_secret,
+    create_owner_playback_url,
     generate_api_key,
     hash_api_key,
     sign_playback,
@@ -63,6 +65,7 @@ logging.basicConfig(level=logging.INFO, handlers=[logging.StreamHandler()], forc
 for handler in logging.getLogger().handlers:
     handler.setFormatter(StructuredFormatter())
 logger = logging.getLogger("hr_stream")
+START_COMMAND_PATTERN = r"^/start(?:@\w+)?(?:\s+.*)?$"
 
 
 class KeyCreateRequest(BaseModel):
@@ -73,6 +76,10 @@ class KeyCreateRequest(BaseModel):
     allowed_domains: list[str] = Field(default_factory=list)
     request_limit_per_minute: int = Field(default=60, ge=1, le=10000)
     expires_at: datetime | None = None
+
+
+class PublicBaseUrlRequest(BaseModel):
+    public_base_url: str = Field(min_length=8, max_length=512)
 
 
 class SlidingLimiter:
@@ -140,6 +147,46 @@ def public_file(record: dict) -> dict:
     }
 
 
+def validate_public_base_url(value: str) -> str:
+    value = value.strip().rstrip("/")
+    try:
+        parsed = urlsplit(value)
+        hostname = parsed.hostname
+        parsed.port
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail="Invalid public base URL") from exc
+    local_hosts = {"localhost", "127.0.0.1", "::1"}
+    if (
+        parsed.scheme not in {"http", "https"}
+        or not hostname
+        or parsed.username
+        or parsed.password
+        or parsed.path not in {"", "/"}
+        or parsed.query
+        or parsed.fragment
+        or (parsed.scheme != "https" and hostname not in local_hosts)
+    ):
+        raise HTTPException(status_code=422, detail="Use an HTTPS origin (HTTP is allowed only for localhost)")
+    return value
+
+
+async def public_base_url(database) -> str:
+    setting = await database.system_settings.find_one({"_id": "public_base_url"})
+    return setting.get("value", DEFAULT_PUBLIC_BASE_URL) if setting else DEFAULT_PUBLIC_BASE_URL
+
+
+def upload_confirmation(record: dict, stream_url: str, base_url: str) -> str:
+    public_url_notice = (
+        "\nSet the deployed HTTPS origin in the admin dashboard before sharing this link."
+        if base_url == DEFAULT_PUBLIC_BASE_URL
+        else ""
+    )
+    return (
+        f"Stored: {record['filename']} ({record['file_size']} bytes)\n"
+        f"File ID: {record['file_id']}\nStream URL (expires in 1 hour): {stream_url}{public_url_notice}"
+    )
+
+
 def _is_expired(expires_at: datetime | None, now: datetime | None = None) -> bool:
     if not expires_at:
         return False
@@ -198,11 +245,37 @@ async def _api_key_from_request(request: Request) -> dict:
 
 
 async def authorize(request: Request, permission: str, file_id: str | None = None, allow_signed: bool = False) -> dict:
-    signed_parameters = {"key", "expires", "sig"}.intersection(request.query_params.keys())
+    signed_parameters = {"key", "owner", "expires", "sig"}.intersection(request.query_params.keys())
     if allow_signed and signed_parameters:
-        key_id = request.query_params.get("key")
+        owner_value = request.query_params.get("owner")
         expires = request.query_params.get("expires", "")
         signature = request.query_params.get("sig", "")
+        if owner_value is not None:
+            try:
+                owner_id = int(owner_value)
+                expiry = int(expires)
+            except ValueError:
+                raise HTTPException(status_code=401, detail="Invalid or expired playback link")
+            owner_key = f"owner:{owner_id}"
+            if not verify_playback(
+                file_id or "", owner_key, expiry, signature, derive_playback_secret(settings.api_hash, settings.bot_token)
+            ):
+                raise HTTPException(status_code=401, detail="Invalid or expired playback link")
+            if not await request.app.state.limiter.allow(owner_key, RATE_LIMIT_PER_MINUTE):
+                raise HTTPException(status_code=429, detail="Playback rate limit exceeded")
+            now = datetime.now(timezone.utc)
+            await request.app.state.database.usage_statistics.update_one(
+                {"date": now.strftime("%Y-%m-%d"), "kind": "api_request", "key_id": owner_key},
+                {"$inc": {"count": 1}, "$setOnInsert": {"created_at": now}},
+                upsert=True,
+            )
+            return {
+                "key_id": owner_key,
+                "owner_id": owner_id,
+                "permissions": ["stream"],
+                "allowed_file_ids": [file_id],
+            }
+        key_id = request.query_params.get("key")
         try:
             expiry = int(expires)
         except ValueError:
@@ -277,7 +350,14 @@ async def lifespan(app: FastAPI):
         await user_client.connect()
         if not await user_client.is_user_authorized():
             raise RuntimeError("Telegram user session is not authorized. Run `python -m app.auth_setup` in a secure terminal first.")
+        account = await user_client.get_me()
+        if not account or account.id != settings.admin_id:
+            raise RuntimeError("The authorized Telegram session does not match ADMIN_ID.")
         await telegram_client.start(bot_token=settings.bot_token)
+        try:
+            await configure_bot_commands(telegram_client)
+        except Exception:
+            logger.exception("Could not register Telegram command menu")
         for session_path in (settings.user_session_path, settings.bot_session_path):
             session_file = Path(f"{session_path}.session")
             if session_file.exists():
@@ -294,6 +374,7 @@ async def lifespan(app: FastAPI):
     app.state.database = database
     app.state.telegram_client = telegram_client
     app.state.user_client = user_client
+    app.state.mtproto_available = True
     app.state.storage = storage
     app.state.limiter = SlidingLimiter()
     app.state.metadata_cache = MetadataCache(METADATA_CACHE_TTL_SECONDS)
@@ -310,6 +391,34 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(title="hr-stream", version="1.0.0", lifespan=lifespan)
+
+
+async def configure_bot_commands(client: TelegramClient) -> None:
+    commands = [
+        types.BotCommand(command="start", description="Open your storage dashboard"),
+        types.BotCommand(command="help", description="Show available commands"),
+        types.BotCommand(command="upload", description="Upload a file"),
+        types.BotCommand(command="mystorage", description="List your stored files"),
+        types.BotCommand(command="search", description="Search your stored files"),
+        types.BotCommand(command="delete", description="Delete one of your files"),
+        types.BotCommand(command="stats", description="Show your storage statistics"),
+        types.BotCommand(command="cancel", description="Cancel the active upload"),
+        types.BotCommand(command="login", description="Admin: check MTProto login"),
+        types.BotCommand(command="logout", description="Admin: log out of MTProto"),
+        types.BotCommand(command="admin_token", description="Admin: open dashboard login"),
+    ]
+    await client(
+        functions.bots.SetBotCommandsRequest(
+            scope=types.BotCommandScopeDefault(),
+            lang_code="",
+            commands=commands,
+        )
+    )
+
+
+@app.get("/", include_in_schema=False)
+async def root():
+    return RedirectResponse(url="/admin", status_code=307)
 
 
 @app.get("/admin", include_in_schema=False)
@@ -355,6 +464,8 @@ async def list_files(request: Request, limit: int = 100, offset: int = 0):
 @app.get("/api/v1/stream/{file_id}")
 async def stream_file(file_id: str, request: Request):
     key_record = await authorize(request, "stream", file_id, allow_signed=True)
+    if not request.app.state.mtproto_available:
+        raise HTTPException(status_code=503, detail="MTProto is logged out; authenticate again and restart the service")
     record = await get_file_record(request, file_id)
     if not record:
         raise HTTPException(status_code=404, detail="File not found")
@@ -451,6 +562,31 @@ async def create_playback_url(file_id: str, request: Request):
     return {"url": url, "expires_at": datetime.fromtimestamp(expires, timezone.utc).isoformat()}
 
 
+@app.post("/api/v1/admin/playback/{file_id}")
+async def admin_playback_url(file_id: str, request: Request):
+    await require_admin(request)
+    if not request.app.state.mtproto_available:
+        raise HTTPException(status_code=503, detail="MTProto is logged out; authenticate again and restart the service")
+    record = await get_file_record(request, file_id)
+    if not record:
+        raise HTTPException(status_code=404, detail="File not found")
+    expires = int(time.time()) + SIGNED_URL_TTL_SECONDS
+    url = create_owner_playback_url(
+        file_id,
+        int(record["owner_id"]),
+        str(request.base_url),
+        expires,
+        derive_playback_secret(settings.api_hash, settings.bot_token),
+    )
+    return {
+        "url": url,
+        "filename": record["filename"],
+        "mime_type": record["mime_type"],
+        "file_size": record["file_size"],
+        "expires_at": datetime.fromtimestamp(expires, timezone.utc).isoformat(),
+    }
+
+
 @app.post("/api/v1/admin/api-keys")
 async def admin_create_key(payload: KeyCreateRequest, request: Request):
     await require_admin(request)
@@ -526,6 +662,24 @@ async def admin_dashboard(request: Request):
     }
 
 
+@app.get("/api/v1/admin/settings")
+async def admin_get_settings(request: Request):
+    await require_admin(request)
+    return {"public_base_url": await public_base_url(request.app.state.database)}
+
+
+@app.put("/api/v1/admin/settings")
+async def admin_update_settings(payload: PublicBaseUrlRequest, request: Request):
+    await require_admin(request)
+    value = validate_public_base_url(payload.public_base_url)
+    await request.app.state.database.system_settings.update_one(
+        {"_id": "public_base_url"},
+        {"$set": {"value": value, "updated_at": datetime.now(timezone.utc)}},
+        upsert=True,
+    )
+    return {"public_base_url": value}
+
+
 @app.get("/api/v1/admin/users")
 async def admin_users(request: Request, limit: int = 100):
     await require_admin(request)
@@ -550,6 +704,8 @@ async def admin_upload_history(request: Request, limit: int = 100):
 @app.delete("/api/v1/admin/files/{file_id}")
 async def admin_delete_file(file_id: str, request: Request):
     await require_admin(request)
+    if not request.app.state.mtproto_available:
+        raise HTTPException(status_code=503, detail="MTProto is logged out; authenticate again and restart the service")
     record = await request.app.state.database.files.find_one({"file_id": file_id})
     if not record:
         raise HTTPException(status_code=404, detail="File not found")
@@ -578,14 +734,40 @@ def register_bot_handlers(application: FastAPI) -> None:
             upsert=True,
         )
 
-    @client.on(events.NewMessage(pattern=r"^/start(?:@\w+)?$", incoming=True))
+    @client.on(events.NewMessage(pattern=START_COMMAND_PATTERN, incoming=True))
     async def start_handler(event):
         await ensure_user(event.sender_id, getattr(await event.get_sender(), "username", None))
         await event.reply("Welcome to your Telegram cloud storage. Send me a file to store it, or use /help for commands.")
 
     @client.on(events.NewMessage(pattern=r"^/help(?:@\w+)?$", incoming=True))
     async def help_handler(event):
-        await event.reply("Commands: /upload, /mystorage, /search query, /delete FILE_ID, /stats, /cancel, /help. Admin: /admin_token. Send a document or video to upload it.")
+        await event.reply("Commands: /upload, /mystorage, /search query, /delete FILE_ID, /stats, /cancel, /help. Admin: /login, /logout, /admin_token. Send a document or video to upload it.")
+
+    @client.on(events.NewMessage(pattern=r"^/login(?:@\w+)?$", incoming=True))
+    async def mtproto_login_handler(event):
+        if not event.is_private or event.sender_id != settings.admin_id:
+            return
+        if application.state.mtproto_available and await application.state.user_client.is_user_authorized():
+            await event.reply("MTProto user session is already logged in.")
+            return
+        await event.reply(
+            "To log in, stop the service and run `python -m app.auth_setup login` in a secure terminal. "
+            "Enter the phone, OTP, and any 2FA password there, never in this chat; then restart the service."
+        )
+
+    @client.on(events.NewMessage(pattern=r"^/logout(?:@\w+)?$", incoming=True))
+    async def mtproto_logout_handler(event):
+        if not event.is_private or event.sender_id != settings.admin_id:
+            return
+        if not application.state.mtproto_available:
+            await event.reply("MTProto user session is already logged out.")
+            return
+        application.state.mtproto_available = False
+        await application.state.user_client.log_out()
+        await event.reply(
+            "MTProto user session logged out. Streaming and uploads are disabled until you run "
+            "`python -m app.auth_setup login` securely and restart the service."
+        )
 
     @client.on(events.NewMessage(pattern=r"^/admin_token(?:@\w+)?$", incoming=True))
     async def admin_token_handler(event):
@@ -652,29 +834,31 @@ def register_bot_handlers(application: FastAPI) -> None:
     @client.on(events.NewMessage(incoming=True, func=lambda event: event.is_private and bool(event.message.media)))
     async def media_handler(event):
         user_id = event.sender_id
+        if not application.state.mtproto_available:
+            await event.reply("Uploads are unavailable while the MTProto admin session is logged out.")
+            return
         if user_id in application.state.upload_tasks:
             await event.reply("An upload is already in progress. Use /cancel before starting another.")
             return
-        status_message = await event.reply("Preparing upload...")
-        last_update = 0.0
-        loop = asyncio.get_running_loop()
-
-        def progress(current, total):
-            nonlocal last_update
-            now = time.monotonic()
-            if total and (now - last_update >= 2 or current >= total):
-                last_update = now
-                percentage = min(100, int(current * 100 / total))
-                asyncio.run_coroutine_threadsafe(status_message.edit(f"Uploading: {percentage}%"), loop)
+        status_message = await event.reply("Copying this Telegram media to storage...")
 
         application.state.upload_tasks[user_id] = asyncio.current_task()
         try:
             sender = await event.get_sender()
             await ensure_user(user_id, getattr(sender, "username", None))
-            record = await application.state.storage.store_message(event.message, user_id, progress)
+            record = await application.state.storage.store_message(event.message, user_id)
             await database.files.update_one({"file_id": record["file_id"]}, {"$setOnInsert": record}, upsert=True)
             await database.upload_logs.insert_one({"file_id": record["file_id"], "owner_id": user_id, "created_at": datetime.now(timezone.utc), "status": "completed"})
-            await status_message.edit(f"Stored: {record['filename']} ({record['file_size']} bytes)\nFile ID: {record['file_id']}")
+            base_url = await public_base_url(database)
+            expires = int(time.time()) + SIGNED_URL_TTL_SECONDS
+            stream_url = create_owner_playback_url(
+                record["file_id"],
+                user_id,
+                base_url,
+                expires,
+                derive_playback_secret(settings.api_hash, settings.bot_token),
+            )
+            await status_message.edit(upload_confirmation(record, stream_url, base_url))
         except asyncio.CancelledError:
             await status_message.edit("Upload cancelled. A partially completed Telegram upload, if any, was not added to your catalog.")
         except Exception as exc:
