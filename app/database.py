@@ -20,6 +20,7 @@ async def ensure_indexes(database: AsyncIOMotorDatabase) -> None:
     await database.streaming_sessions.create_index("session_id", unique=True)
     await database.streaming_sessions.create_index("expires_at", expireAfterSeconds=0)
     await database.upload_logs.create_index([("created_at", -1)])
+    await database.webhook_updates.create_index("update_id", unique=True)
     await database.usage_statistics.create_index([("date", 1), ("kind", 1)])
     await database.admins.create_index("telegram_user_id", unique=True)
     await database.admins.create_index("token_hash", unique=True, sparse=True)

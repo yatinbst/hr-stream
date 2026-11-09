@@ -433,7 +433,8 @@ async def lifespan(app: FastAPI):
         app.state.user_client = user_client
         app.state.mtproto_available = True
         storage.mtproto_client = user_client
-    register_bot_handlers(app)
+    if telegram_client:
+        register_bot_handlers(app)
     logger.info("Service started")
     try:
         yield
