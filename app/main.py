@@ -42,8 +42,10 @@ from app.security import (
     sign_playback,
     verify_playback,
 )
+from app.telegram_api import TelegramBotAPI
 from app.telegram_storage import TelegramStorage
 from app.topic_archive import register_topic_archive_handlers
+from app.webhook import router as telegram_webhook_router
 
 settings = get_settings()
 
@@ -185,7 +187,7 @@ def validate_public_base_url(value: str) -> str:
 
 async def public_base_url(database) -> str:
     setting = await database.system_settings.find_one({"_id": "public_base_url"})
-    return setting.get("value", DEFAULT_PUBLIC_BASE_URL) if setting else DEFAULT_PUBLIC_BASE_URL
+    return setting.get("value", settings.base_url) if setting else settings.base_url
 
 
 def upload_confirmation(record: dict, stream_url: str, base_url: str) -> str:
@@ -372,26 +374,47 @@ async def lifespan(app: FastAPI):
             }},
             upsert=True,
         )
-    telegram_client = TelegramClient(str(settings.bot_session_path), settings.api_id, settings.api_hash)
-    try:
-        await telegram_client.start(bot_token=settings.bot_token)
+    telegram_client = None
+    telegram_api = None
+    if settings.deployment_mode == "polling":
+        telegram_client = TelegramClient(str(settings.bot_session_path), settings.api_id, settings.api_hash)
         try:
-            await configure_bot_commands(telegram_client)
+            await telegram_client.start(bot_token=settings.bot_token)
+            try:
+                await configure_bot_commands(telegram_client)
+            except Exception:
+                logger.exception("Could not register Telegram command menu")
+            session_file = Path(f"{settings.bot_session_path}.session")
+            if session_file.exists():
+                os.chmod(session_file, 0o600)
         except Exception:
-            logger.exception("Could not register Telegram command menu")
-        session_file = Path(f"{settings.bot_session_path}.session")
-        if session_file.exists():
-            os.chmod(session_file, 0o600)
-    except Exception:
-        await telegram_client.disconnect()
-        mongo_client.close()
-        raise
+            await telegram_client.disconnect()
+            mongo_client.close()
+            raise
+    else:
+        telegram_api = TelegramBotAPI(settings.bot_token)
+        try:
+            await telegram_api.set_webhook(settings.webhook_url, settings.webhook_secret)
+            await telegram_api.set_commands([
+                {"command": "start", "description": "Open your storage"},
+                {"command": "help", "description": "Show available commands"},
+                {"command": "stats", "description": "Show file statistics"},
+                {"command": "delete", "description": "Delete a stored file"},
+                {"command": "status", "description": "Show service status"},
+                {"command": "broadcast", "description": "Owner: broadcast a message"},
+            ])
+        except Exception:
+            await telegram_api.close()
+            mongo_client.close()
+            raise
 
-    storage = TelegramStorage(telegram_client, None, settings.storage_channel_id, MAX_UPLOAD_BYTES)
+    storage = TelegramStorage(telegram_client or telegram_api, None, settings.storage_channel_id, MAX_UPLOAD_BYTES)
     storage.database = database
     app.state.mongo_client = mongo_client
     app.state.database = database
     app.state.telegram_client = telegram_client
+    app.state.telegram_api = telegram_api
+    app.state.webhook_tasks = set()
     app.state.user_client = None
     app.state.mtproto_available = False
     app.state.session_cipher = cipher
@@ -415,7 +438,10 @@ async def lifespan(app: FastAPI):
     try:
         yield
     finally:
-        await telegram_client.disconnect()
+        if telegram_client:
+            await telegram_client.disconnect()
+        if telegram_api:
+            await telegram_api.close()
         user_client = get_user_client(app)
         if user_client:
             await user_client.disconnect()
@@ -425,6 +451,7 @@ async def lifespan(app: FastAPI):
 app = FastAPI(title="hr-stream", version="1.0.0", lifespan=lifespan)
 app.include_router(cms_admin_router)
 app.include_router(cms_public_router)
+app.include_router(telegram_webhook_router)
 
 
 async def configure_bot_commands(client: TelegramClient) -> None:

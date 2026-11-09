@@ -1,4 +1,5 @@
 import os
+import re
 from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
@@ -24,7 +25,7 @@ def _integer_setting(name: str) -> int:
 def _admin_id_settings() -> tuple[int, ...]:
     value = os.getenv("ADMIN_IDS", "").strip()
     if not value:
-        legacy_admin_id = _integer_setting("ADMIN_ID")
+        legacy_admin_id = _integer_setting("ADMIN_ID") or _integer_setting("OWNER_ID")
         return (legacy_admin_id,) if legacy_admin_id else ()
     try:
         admin_ids = tuple(dict.fromkeys(int(item.strip()) for item in value.split(",")))
@@ -46,6 +47,11 @@ class Settings:
     admin_ids: tuple[int, ...] = ()
     mongo_db_name: str = "telegram_cloud"
     encryption_key: str = field(default="", repr=False)
+    deployment_mode: str = "polling"
+    webhook_url: str = field(default="", repr=False)
+    webhook_secret: str = field(default="", repr=False)
+    port: int = 8000
+    base_url: str = "http://localhost:8000"
 
     @classmethod
     def from_environment(cls) -> "Settings":
@@ -56,11 +62,16 @@ class Settings:
             api_hash=os.getenv("API_HASH", "").strip(),
             bot_token=os.getenv("BOT_TOKEN", "").strip(),
             admin_id=admin_ids[0] if admin_ids else 0,
-            mongo_db_url=(os.getenv("MONGO_URI") or os.getenv("MONGO_DB_URL", "")).strip(),
+            mongo_db_url=(os.getenv("DATABASE_URL") or os.getenv("MONGO_URI") or os.getenv("MONGO_DB_URL", "")).strip(),
             storage_channel_id=_integer_setting("STORAGE_CHANNEL_ID"),
             admin_ids=admin_ids,
             mongo_db_name=os.getenv("DB_NAME", "telegram_cloud").strip(),
             encryption_key=os.getenv("ENCRYPTION_KEY", "").strip(),
+            deployment_mode=os.getenv("DEPLOYMENT_MODE", "polling").strip().lower(),
+            webhook_url=os.getenv("WEBHOOK_URL", "").strip().rstrip("/"),
+            webhook_secret=os.getenv("WEBHOOK_SECRET", "").strip(),
+            port=_integer_setting("PORT") or 8000,
+            base_url=os.getenv("BASE_URL", "http://localhost:8000").strip().rstrip("/"),
         )
 
     def validate_runtime(self) -> None:
@@ -79,6 +90,17 @@ class Settings:
                 missing.append(name)
         if missing:
             raise ConfigurationError("Missing required environment variables: " + ", ".join(missing))
+        if self.deployment_mode not in {"polling", "webhook"}:
+            raise ConfigurationError("DEPLOYMENT_MODE must be polling or webhook")
+        if self.port < 1 or self.port > 65535:
+            raise ConfigurationError("PORT must be between 1 and 65535")
+        if self.deployment_mode == "webhook":
+            if not self.webhook_url or not self.webhook_secret:
+                raise ConfigurationError("WEBHOOK_URL and WEBHOOK_SECRET are required in webhook mode")
+            if not self.webhook_url.startswith("https://"):
+                raise ConfigurationError("WEBHOOK_URL must use HTTPS")
+            if not re.fullmatch(r"[A-Za-z0-9_-]{1,256}", self.webhook_secret):
+                raise ConfigurationError("WEBHOOK_SECRET must be 1-256 letters, numbers, underscores, or hyphens")
         if self.api_id < 1:
             raise ConfigurationError("API_ID must be a positive integer")
         if not (self.admin_ids or self.admin_id):

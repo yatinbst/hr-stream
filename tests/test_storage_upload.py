@@ -19,6 +19,7 @@ class FakeBotClient:
         self.download_called = False
         self.send_called = False
         self.sent_media = None
+        self.sent_caption = None
 
     async def download_media(self, message, file, progress_callback=None):
         self.download_called = True
@@ -30,6 +31,7 @@ class FakeBotClient:
     async def send_file(self, entity, file, **kwargs):
         self.send_called = True
         self.sent_media = file
+        self.sent_caption = kwargs.get("caption")
         return SimpleNamespace(
             id=77,
             document=SimpleNamespace(size=getattr(getattr(file, "document", None), "size", 0), id=9001),
@@ -58,11 +60,19 @@ class FakeMtprotoClient:
 
 def make_message(size=10):
     document = SimpleNamespace(
+        id=1234,
         attributes=[SimpleNamespace(file_name="lesson.mp4")],
         size=size,
         mime_type="video/mp4",
     )
-    return SimpleNamespace(media=object(), document=document, photo=None)
+    return SimpleNamespace(
+        media=object(),
+        document=document,
+        photo=None,
+        id=55,
+        chat_id=42,
+        message="Original lesson caption",
+    )
 
 
 def test_upload_reuses_incoming_media_without_download_or_second_upload():
@@ -78,9 +88,15 @@ def test_upload_reuses_incoming_media_without_download_or_second_upload():
         assert not bot_client.download_called
         assert bot_client.send_called
         assert bot_client.sent_media is message.media
+        assert bot_client.sent_caption == "Original lesson caption"
         assert not mtproto_client.send_called
         assert record["file_size"] == 10
         assert record["chat_id"] == -100123
+        assert record["source_chat_id"] == 42
+        assert record["source_message_id"] == 55
+        assert record["source_file_unique_id"] == "1234"
+        assert record["caption"] == "Original lesson caption"
+        assert record["metadata"]["attributes"] == [{"file_name": "lesson.mp4"}]
 
     asyncio.run(run())
 

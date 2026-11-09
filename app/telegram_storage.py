@@ -36,7 +36,9 @@ class TelegramStorage:
         if not Path(filename).suffix:
             filename += mimetypes.guess_extension(mime_type) or ""
 
-        existing = await self._find_duplicate(owner_id, filename, size, mime_type)
+        source_media = document or photo
+        source_file_unique_id = str(getattr(source_media, "id", "")) or None
+        existing = await self._find_duplicate(owner_id, source_file_unique_id)
         if existing:
             return existing
 
@@ -47,7 +49,7 @@ class TelegramStorage:
                 stored = await self.bot_client.send_file(
                     self.storage_channel,
                     source_message.media,
-                    caption=f"hr-stream:{owner_id}:{filename}",
+                    caption=getattr(source_message, "message", None),
                     force_document=bool(document),
                     supports_streaming=mime_type.startswith("video/"),
                 )
@@ -74,27 +76,96 @@ class TelegramStorage:
 
         stored_document = getattr(stored, "document", None)
         stored_photo = getattr(stored, "photo", None)
+        stored_media = stored_document or stored_photo
         stored_size = int(getattr(stored_document, "size", 0) or size)
+        metadata = {
+            "attributes": [
+                {
+                    key: value
+                    for key, value in vars(attribute).items()
+                    if not key.startswith("_") and isinstance(value, (str, int, float, bool, type(None)))
+                }
+                for attribute in attributes
+            ],
+            "media_type": type(media).__name__,
+        }
         record = {
             "file_id": uuid.uuid4().hex,
             "owner_id": owner_id,
             "chat_id": self.storage_channel,
             "message_id": stored.id,
-            "telegram_file_id": str(getattr(stored_document or stored_photo, "id", "")),
+            "telegram_file_id": str(getattr(stored_media, "id", "")),
+            "file_unique_id": str(getattr(stored_media, "id", "")) or None,
+            "source_chat_id": getattr(message, "chat_id", None),
+            "source_message_id": getattr(message, "id", None),
+            "source_file_unique_id": source_file_unique_id,
             "file_size": stored_size,
             "mime_type": mime_type,
             "filename": filename,
+            "caption": getattr(message, "message", None),
+            "metadata": metadata,
             "uploaded_at": datetime.now(timezone.utc),
         }
         logger.info("Stored Telegram media", extra={"file_id": record["file_id"], "size": stored_size})
         return record
 
-    async def _find_duplicate(self, owner_id: int, filename: str, size: int, mime_type: str):
-        return await self.database.files.find_one({
+    async def store_webhook_message(self, message: dict, owner_id: int, bot_api) -> dict:
+        media_type = next((name for name in ("video", "document", "audio", "photo") if message.get(name)), None)
+        if not media_type:
+            raise ValueError("Send a video, document, or audio file to upload it.")
+        source_media = message[media_type]
+        if media_type == "photo":
+            source_media = source_media[-1]
+        size = int(source_media.get("file_size") or 0)
+        if size > self.max_upload_bytes:
+            raise ValueError(f"This file exceeds the configured upload limit of {self.max_upload_bytes} bytes.")
+        mime_type = source_media.get("mime_type") or mimetypes.guess_type(source_media.get("file_name", ""))[0]
+        mime_type = mime_type or ("video/mp4" if media_type == "video" else "application/octet-stream")
+        filename = source_media.get("file_name") or f"telegram-{uuid.uuid4().hex}"
+        filename = Path(filename).name
+        if not Path(filename).suffix:
+            filename += mimetypes.guess_extension(mime_type) or ""
+
+        source_file_unique_id = source_media.get("file_unique_id")
+        existing = await self._find_duplicate(owner_id, source_file_unique_id)
+        if existing:
+            return existing
+
+        source_chat_id = message.get("chat", {}).get("id")
+        source_message_id = message.get("message_id")
+        stored = await bot_api.copy_message(self.storage_channel, source_chat_id, source_message_id)
+        record = {
+            "file_id": uuid.uuid4().hex,
             "owner_id": owner_id,
-            "filename": filename,
+            "chat_id": self.storage_channel,
+            "message_id": stored["message_id"],
+            "telegram_file_id": source_media.get("file_id", ""),
+            "file_unique_id": source_file_unique_id,
+            "source_chat_id": source_chat_id,
+            "source_message_id": source_message_id,
+            "source_file_unique_id": source_file_unique_id,
             "file_size": size,
             "mime_type": mime_type,
+            "filename": filename,
+            "caption": message.get("caption"),
+            "metadata": {
+                "media_type": media_type,
+                "attributes": {
+                    key: value for key, value in source_media.items()
+                    if key not in {"file_id", "file_unique_id"}
+                },
+            },
+            "uploaded_at": datetime.now(timezone.utc),
+        }
+        logger.info("Stored webhook Telegram media", extra={"file_id": record["file_id"], "size": size})
+        return record
+
+    async def _find_duplicate(self, owner_id: int, source_file_unique_id: str | None):
+        if not source_file_unique_id:
+            return None
+        return await self.database.files.find_one({
+            "owner_id": owner_id,
+            "source_file_unique_id": source_file_unique_id,
         })
 
     @property
