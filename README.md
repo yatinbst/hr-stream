@@ -8,10 +8,13 @@ Application environment variables are listed in `.env.example`:
 
 - `API_ID`, `API_HASH`: Telegram application credentials from [my.telegram.org](https://my.telegram.org).
 - `BOT_TOKEN`: bot token from BotFather.
-- `ADMIN_IDS`: comma-separated Telegram IDs allowed to manage MTProto login; the first ID remains the super-admin for the dashboard. Legacy `ADMIN_ID` is accepted.
+- `OWNER_ID` or `ADMIN_IDS`: the owner/admin Telegram ID, or a comma-separated admin list. Legacy `ADMIN_ID` is accepted.
 - `ENCRYPTION_KEY`: Fernet key used to encrypt the MTProto session in MongoDB.
-- `MONGO_URI`, `DB_NAME`: MongoDB connection URI and database name. Legacy `MONGO_DB_URL` is accepted.
+- `DATABASE_URL`, `DB_NAME`: MongoDB connection URI and database name. `MONGO_URI` and `MONGO_DB_URL` remain accepted aliases. The Python application currently requires MongoDB.
 - `STORAGE_CHANNEL_ID`: integer channel ID; negative IDs are supported.
+- `DEPLOYMENT_MODE`: `polling` (default, full Telethon feature set) or `webhook` (FastAPI Bot API adapter).
+- `WEBHOOK_URL`, `WEBHOOK_SECRET`: required in webhook mode. The URL must be HTTPS and point to `/telegram/webhook`; the secret is checked on every update.
+- `PORT`, `BASE_URL`: listening port and public HTTPS origin used to construct permanent playback links.
 - `TOPIC_ARCHIVE_PATH`: optional persistent location for the SQLite topic archive.
 
 Copy `.env.example` to `.env` and fill in the required values. Generate `ENCRYPTION_KEY` with `python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"`. Keep `.env` private and never commit or print its values in logs. The service fails at startup with the names of missing or malformed settings; it does not supply fake credentials.
@@ -31,6 +34,8 @@ Copy `.env.example` to `.env` and fill in the required values. Generate `ENCRYPT
 4. Use `/status` to check the session, `/logout` to revoke and delete it, and `/cancel` to abort an in-progress login. Login expires after five minutes. `/resend` requests another OTP if the code expires.
 5. Send `/start`, then use `/upload` and the storage commands. The bot needs administrator access to the private storage channel.
 
+Polling is the default and retains the existing course, topic archive, interactive account login, and storage commands. In Python webhook mode, set `DEPLOYMENT_MODE=webhook`, `WEBHOOK_URL=https://your-host/telegram/webhook`, and a random 1-256 character `WEBHOOK_SECRET`; startup registers the webhook with Telegram. The endpoint accepts only Telegram requests carrying the matching secret header and deduplicates update IDs. Webhook mode supports private file uploads, `/start`, `/help`, `/stats`, `/delete`, `/status`, and owner-only `/broadcast`. The interactive `/login`, course navigation, and topic archive handlers remain polling-only. To provision the encrypted MTProto session, first run polling mode and complete `/login`; then switch to webhook mode. Without that session, uploads can be copied but Python streaming returns 503.
+
 The bot needs permission to post in the private storage channel, and the user account needs permission to read and delete stored messages. Uploads reuse Telegram's existing media reference to copy the file from the incoming message into the storage channel server-side; the server does not download and upload a second copy. The application accepts media up to 2 GiB when Telegram permits it. Telegram's current account/API restrictions still apply; the service does not bypass them or promise unlimited storage, bandwidth, or concurrency.
 
 ## Admin And Playback
@@ -47,7 +52,7 @@ The bot processes pending group or channel history when an administrator runs `/
 
 Add the bot as an administrator in each group or channel so it can read chat history. In channels, Telegram must expose the posting administrator's identity for the admin check; channel posts sent as the channel itself cannot be verified as an individual admin. The SQLite database defaults to `~/.hr-stream/topic_archive.sqlite3`; set `TOPIC_ARCHIVE_PATH` to a persistent location when the host filesystem is ephemeral. Media records store Bot API-compatible `file_id` values.
 
-Set **Public playback URL** in the dashboard to the deployed HTTPS origin. After each successful upload, the bot replies with an owner-scoped signed stream URL that expires after one hour. The default `http://localhost:8000` is for local testing only.
+Set **Public playback URL** in the dashboard, or `BASE_URL`, to the deployed HTTPS origin. Upload confirmations include a permanent signed player URL and a download URL. These are bearer links: anyone holding a link can use it until the file is deleted or the owner loses access. The HMAC signature is derived from server credentials; no credential is included in the URL. API-created playback links remain short-lived. The default `http://localhost:8000` is for local testing only.
 
 Create an API key from the dashboard or `POST /api/v1/admin/api-keys`. Keys must be scoped to a Telegram `owner_id` or explicit `allowed_file_ids`; they can also have permissions, domain restrictions, request limits, and an expiration. Plaintext API keys are returned only at creation/regeneration and are stored as hashes.
 
@@ -65,7 +70,7 @@ Use the API key with `POST /api/v1/playback/{file_id}` to obtain a signed, expir
 
 CMS route groups include `/api/v1/cms/courses`, `/subjects`, `/chapters`, `/contents`, `/admins`, `/users`, `/files`, `/overview`, and `/activity`. Hierarchy delete endpoints accept `?delete_stored_files=true` only when the admin explicitly chooses to remove unreferenced Telegram files; the default is false.
 
-In `/admin`, use **Play** on any stored video to open the built-in player. It uses HTML5 controls for pause and byte-range seeking, offers playback speeds from 0.75× to 2×, and clears the signed stream URL when the dialog closes.
+In `/admin`, use **Play** on any stored video to open the built-in player. Permanent `/watch/{file_id}` links serve a responsive HTML5 player with native pause, seek, buffering, and fullscreen controls. Python byte-range requests use the persisted MTProto user session and stream in chunks without staging the whole file. `GET|HEAD /api/v1/stream/{file_id}` returns `Accept-Ranges`, correct `Content-Length`/MIME headers, `206 Partial Content` for valid ranges, and `416` for invalid ranges. Add `download=1` to an authorized stream URL for attachment disposition.
 
 ## Deployment
 

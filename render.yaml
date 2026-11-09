@@ -13,8 +13,10 @@ services:
         sync: false
       - key: ADMIN_IDS
         sync: false
-      - key: MONGO_URI
+      - key: DATABASE_URL
         sync: false
+      - key: DEPLOYMENT_MODE
+        value: polling
       - key: DB_NAME
         value: telegram_cloud
       - key: ENCRYPTION_KEY

@@ -12,6 +12,11 @@ async def connect_database(uri: str, database_name: str) -> tuple[AsyncIOMotorCl
 async def ensure_indexes(database: AsyncIOMotorDatabase) -> None:
     await database.users.create_index("telegram_user_id", unique=True)
     await database.files.create_index("file_id", unique=True)
+    await database.files.create_index(
+        [("owner_id", 1), ("source_file_unique_id", 1)],
+        unique=True,
+        partialFilterExpression={"source_file_unique_id": {"$type": "string"}},
+    )
     await database.files.create_index([("owner_id", 1), ("uploaded_at", -1)])
     await database.files.create_index([("filename", "text"), ("mime_type", "text")])
     await database.files.create_index([("owner_id", 1), ("file_size", 1), ("filename", 1)])

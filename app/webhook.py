@@ -134,8 +134,11 @@ async def _handle_message(request: Request, message: dict) -> None:
         return
 
     try:
-        record = await request.app.state.storage.store_webhook_message(message, user_id, request.app.state.telegram_api)
-        await database.files.update_one({"file_id": record["file_id"]}, {"$setOnInsert": record}, upsert=True)
+        async with request.app.state.webhook_upload_lock:
+            record = await request.app.state.storage.store_webhook_message(
+                message, user_id, request.app.state.telegram_api
+            )
+            await database.files.update_one({"file_id": record["file_id"]}, {"$setOnInsert": record}, upsert=True)
         await database.upload_logs.insert_one({
             "file_id": record["file_id"],
             "owner_id": user_id,

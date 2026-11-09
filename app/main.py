@@ -392,6 +392,15 @@ async def lifespan(app: FastAPI):
     telegram_client = None
     telegram_api = None
     if settings.deployment_mode == "polling":
+        telegram_api = TelegramBotAPI(settings.bot_token)
+        try:
+            await telegram_api.delete_webhook()
+        except Exception:
+            mongo_client.close()
+            raise
+        finally:
+            await telegram_api.close()
+            telegram_api = None
         telegram_client = TelegramClient(str(settings.bot_session_path), settings.api_id, settings.api_hash)
         try:
             await telegram_client.start(bot_token=settings.bot_token)
@@ -430,6 +439,7 @@ async def lifespan(app: FastAPI):
     app.state.telegram_client = telegram_client
     app.state.telegram_api = telegram_api
     app.state.webhook_tasks = set()
+    app.state.webhook_upload_lock = asyncio.Lock()
     app.state.user_client = None
     app.state.mtproto_available = False
     app.state.session_cipher = cipher

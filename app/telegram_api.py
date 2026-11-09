@@ -43,6 +43,9 @@ class TelegramBotAPI:
     async def set_webhook(self, url: str, secret: str) -> None:
         await self.call("setWebhook", {"url": url, "secret_token": secret, "allowed_updates": ["message"]})
 
+    async def delete_webhook(self) -> None:
+        await self.call("deleteWebhook", {"drop_pending_updates": False})
+
     async def set_commands(self, commands: list[dict]) -> None:
         await self.call("setMyCommands", {"commands": commands})
 
