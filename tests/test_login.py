@@ -170,3 +170,64 @@ def test_login_flow_deletes_inputs_and_saves_only_encrypted_session(monkeypatch)
     monkeypatch.setattr(login_module, "TelegramClient", FakeUserClient)
     monkeypatch.setattr(login_module, "StringSession", FakeStringSession)
     asyncio.run(run())
+
+
+def test_logout_removes_undecryptable_session_and_allows_login():
+    class FakeSessions:
+        def __init__(self, record):
+            self.record = record
+
+        async def find_one(self, _query):
+            return self.record
+
+        async def delete_one(self, _query):
+            deleted = self.record is not None
+            self.record = None
+            return SimpleNamespace(deleted_count=int(deleted))
+
+    class FakeBot:
+        def __init__(self):
+            self.handlers = {}
+
+        def on(self, _event_builder):
+            def register(handler):
+                self.handlers[handler.__name__] = handler
+                return handler
+            return register
+
+    class FakeEvent:
+        def __init__(self):
+            self.sender_id = 42
+            self.is_private = True
+            self.responses = []
+
+        async def respond(self, message):
+            self.responses.append(message)
+
+    async def run():
+        encrypted_with_old_key = encrypt_session_string(Fernet(Fernet.generate_key()), "old-session")
+        sessions = FakeSessions({"_id": "active", "session_enc": encrypted_with_old_key})
+        database = SimpleNamespace(sessions=sessions)
+        application = SimpleNamespace(state=SimpleNamespace(
+            user_client=None,
+            mtproto_available=False,
+            storage=SimpleNamespace(mtproto_client=None),
+            session_lock=None,
+        ))
+        settings = SimpleNamespace(api_id=12345, api_hash="api-hash", admin_id=42, admin_ids=(42,))
+        bot = FakeBot()
+        register_login_handlers(bot, application, database, settings, Fernet(Fernet.generate_key()))
+
+        logout_event = FakeEvent()
+        await bot.handlers["logout_command"](logout_event)
+
+        assert sessions.record is None
+        assert any("Local session deleted" in response for response in logout_event.responses)
+        assert any("ENCRYPTION_KEY" in response for response in logout_event.responses)
+
+        login_event = FakeEvent()
+        await bot.handlers["login_command"](login_event)
+        assert any("Send your phone number" in response for response in login_event.responses)
+        await application.state.cancel_login_flow(42)
+
+    asyncio.run(run())

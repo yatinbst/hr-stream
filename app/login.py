@@ -298,44 +298,64 @@ def register_login_handlers(client: TelegramClient, application, database, setti
         await cancel_login_flow(event.sender_id)
         async with session_lock:
             user_client = get_user_client(application)
-            saved_session = await get_active_session(database)
-            if user_client is None:
-                if not saved_session:
-                    await event.respond("You are not logged in.")
-                    return
-                stale_client = None
+            try:
+                saved_session = await get_active_session(database)
+            except Exception:
+                await event.respond("Could not access the saved session record. Check database connectivity and try /logout again.")
+                return
+            if user_client is None and not saved_session:
+                await event.respond("You are not logged in.")
+                return
+
+            remote_logout_confirmed = False
+            remote_logout_problem = "Telegram could not confirm logout of the old session."
+            client_to_disconnect = user_client
+            if user_client is None and saved_session:
                 try:
                     session_string = decrypt_session_string(cipher, saved_session["session_enc"])
-                    stale_client = TelegramClient(StringSession(session_string), settings.api_id, settings.api_hash)
-                    await stale_client.connect()
-                    if await stale_client.is_user_authorized():
-                        await stale_client.log_out()
-                    await stale_client.disconnect()
+                    client_to_disconnect = TelegramClient(
+                        StringSession(session_string), settings.api_id, settings.api_hash
+                    )
+                    await client_to_disconnect.connect()
+                    if await client_to_disconnect.is_user_authorized():
+                        await client_to_disconnect.log_out()
+                    remote_logout_confirmed = True
+                except (InvalidToken, KeyError, UnicodeError):
+                    remote_logout_problem = "The saved session could not be decrypted; verify ENCRYPTION_KEY."
                 except Exception:
-                    if stale_client:
-                        try:
-                            await stale_client.disconnect()
-                        except Exception:
-                            pass
-                    await event.respond("Could not revoke the saved Telegram session. Check ENCRYPTION_KEY and connectivity; the session record was retained.")
-                    return
-                await delete_active_session(database)
-                await event.respond("✅ Logged out, session deleted.")
-                return
-            try:
-                await user_client.log_out()
-            except Exception:
-                await event.respond("Telegram could not revoke the active session. It was not deleted; try /logout again.")
-                return
-            await delete_active_session(database)
+                    remote_logout_problem = "Telegram remote logout could not be confirmed because the session could not connect."
+            elif user_client:
+                try:
+                    await user_client.log_out()
+                    remote_logout_confirmed = True
+                except Exception:
+                    remote_logout_problem = "Telegram remote logout failed or could not be confirmed."
+
+            if client_to_disconnect:
+                try:
+                    await client_to_disconnect.disconnect()
+                except Exception:
+                    pass
             application.state.user_client = None
             application.state.mtproto_available = False
             application.state.storage.mtproto_client = None
+
             try:
-                await user_client.disconnect()
+                await delete_active_session(database)
             except Exception:
-                pass
-            await event.respond("✅ Logged out, session deleted.")
+                await event.respond(
+                    "Telegram logout was attempted, but the local session record could not be deleted. "
+                    "Check database connectivity; /login will remain blocked until the record is removed."
+                )
+                return
+
+            if remote_logout_confirmed:
+                await event.respond("✅ Local session deleted and Telegram logout confirmed. Send /login to connect again.")
+            else:
+                await event.respond(
+                    f"Local session deleted. {remote_logout_problem} You can send /login now; "
+                    "if needed, revoke the old device from Telegram Settings > Devices."
+                )
 
     @client.on(events.NewMessage(pattern=r"^/status(?:@\w+)?$", incoming=True))
     async def status_command(event):

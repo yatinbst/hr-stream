@@ -356,6 +356,8 @@ async function ensureTelegramWebhook(env: Env): Promise<boolean> {
       { command: "stats", description: "Show file statistics" },
       { command: "delete", description: "Delete a stored file" },
       { command: "status", description: "Show service status" },
+      { command: "logout", description: "Python MTProto session logout" },
+      { command: "login", description: "Python MTProto session login" },
       { command: "admin_token", description: "Owner: open the web dashboard" },
       { command: "broadcast", description: "Owner: broadcast a message" },
     ],
@@ -493,7 +495,15 @@ async function handleMessage(env: Env, message: Record<string, any>, context: Ex
     return;
   }
   if (command === "/help") {
-    await sendMessage(env, chat.id, "Commands: /start, /help, /stats, /delete FILE_ID, /status. Owner: /admin_token, /broadcast MESSAGE.");
+    await sendMessage(env, chat.id, "Commands: /start, /help, /stats, /delete FILE_ID, /status. Use /logout and /login in the Python bot to reset its MTProto session. Owner: /admin_token, /broadcast MESSAGE.");
+    return;
+  }
+  if (command === "/logout" || command === "/login") {
+    await sendMessage(
+      env,
+      chat.id,
+      "Cloudflare Workers uses Telegram Bot API and has no MTProto user session to reset. Use /logout, then /login in the Python bot for MTProto streaming. Worker playback is limited to Telegram Bot API files up to 20 MiB.",
+    );
     return;
   }
   if (command === "/status") {
