@@ -367,7 +367,54 @@ async function handleMediaRoute(request: Request, env: Env, pathname: string): P
 export default {
   async fetch(request: Request, env: Env, context: ExecutionContext): Promise<Response> {
     const url = new URL(request.url);
-    if (request.method === "GET" && url.pathname === "/health") return jsonResponse({ status: "ok" });
+    if (request.method === "GET" && url.pathname === "/") {
+      return new Response(`<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>HR Stream</title>
+  <style>
+    :root { color-scheme: light; font-family: system-ui, sans-serif; color: #172521; background: #f3f6f4; }
+    body { margin: 0; min-height: 100vh; display: grid; place-items: center; padding: 20px; }
+    main { width: min(100%, 560px); padding: 28px; background: #fff; border: 1px solid #dce5df; border-radius: 8px; }
+    h1 { margin: 0 0 12px; font-size: 24px; }
+    p { line-height: 1.55; }
+    .status { display: flex; align-items: center; gap: 9px; font-weight: 650; }
+    .dot { width: 10px; height: 10px; border-radius: 50%; background: #a66a22; }
+    .dot.ok { background: #25815c; }
+    a { color: #17684d; }
+    code { overflow-wrap: anywhere; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>HR Stream</h1>
+    <p class="status"><span id="dot" class="dot"></span><span id="status">Checking Worker and database…</span></p>
+    <p>This service receives bot updates through Telegram's webhook. To start the bot, register the webhook at <code>/telegram/webhook</code> and configure the Worker secrets.</p>
+    <p><a href="/health">Health endpoint</a></p>
+  </main>
+  <script>
+    fetch('/health').then((response) => {
+      document.getElementById('status').textContent = response.ok ? 'Worker and database are available' : 'Worker is deployed, but the database check failed';
+      document.getElementById('dot').classList.toggle('ok', response.ok);
+    }).catch(() => {
+      document.getElementById('status').textContent = 'Health check unavailable';
+    });
+  </script>
+</body>
+</html>`, {
+        headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store", "x-content-type-options": "nosniff" },
+      });
+    }
+    if (request.method === "GET" && url.pathname === "/health") {
+      try {
+        await env.DB.prepare("SELECT 1 AS ok").first();
+        return jsonResponse({ status: "ok", database: "ok" });
+      } catch {
+        return jsonResponse({ status: "unavailable", database: "unavailable" }, 503);
+      }
+    }
     if (request.method === "POST" && url.pathname === "/telegram/webhook") {
       if (!env.WEBHOOK_SECRET || !constantTimeEqual(request.headers.get("x-telegram-bot-api-secret-token") ?? "", env.WEBHOOK_SECRET)) {
         return jsonResponse({ error: "Unauthorized" }, 401);
