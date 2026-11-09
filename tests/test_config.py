@@ -82,6 +82,15 @@ def test_supports_database_url_owner_id_and_runtime_settings(monkeypatch):
     assert settings.port == 9000
 
 
+def test_owner_id_takes_precedence_over_legacy_admin_id(monkeypatch):
+    set_valid_environment(monkeypatch)
+    monkeypatch.delenv("ADMIN_IDS")
+    monkeypatch.setenv("ADMIN_ID", "111")
+    monkeypatch.setenv("OWNER_ID", "222")
+
+    assert Settings.from_environment().admin_id == 222
+
+
 def test_webhook_mode_requires_https_url_and_secret(monkeypatch):
     set_valid_environment(monkeypatch)
     monkeypatch.setenv("DEPLOYMENT_MODE", "webhook")
@@ -93,7 +102,7 @@ def test_webhook_mode_requires_https_url_and_secret(monkeypatch):
 
 
 def test_missing_values_report_required_environment_names():
-    with pytest.raises(ConfigurationError, match="API_ID.*API_HASH.*BOT_TOKEN.*ADMIN_IDS.*MONGO_URI.*STORAGE_CHANNEL_ID.*ENCRYPTION_KEY"):
+    with pytest.raises(ConfigurationError, match="API_ID.*API_HASH.*BOT_TOKEN.*ADMIN_IDS.*DATABASE_URL.*STORAGE_CHANNEL_ID.*ENCRYPTION_KEY"):
         Settings(0, "", "", 0, "", 0).validate_runtime()
 
 

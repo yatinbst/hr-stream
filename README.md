@@ -74,12 +74,48 @@ In `/admin`, use **Play** on any stored video to open the built-in player. Perma
 
 ## Deployment
 
-- Docker: build with `docker build -t hr-stream .`; provide the required environment variables as runtime secrets, never bake them into the image. A local `.env` file is not copied into the image, so configure these variables in the hosting provider's environment settings. If startup reports missing variables, add the named settings there and redeploy. The container runs as a non-root user; mount persistent storage at `/home/app/.hr-stream` for the bot session and topic archive.
-- Render: `render.yaml` declares the new settings and a disk. Set their values in the Render dashboard and provision MongoDB separately. The user session itself is encrypted in MongoDB.
-- Koyeb: `koyeb.yaml` deploys the existing Dockerfile on port `8000`; no buildpack is needed. Create Koyeb secrets named `api-id`, `api-hash`, `bot-token`, `admin-ids`, `mongo-uri`, `encryption-key`, and `storage-channel-id`. The manifest maps these secrets to the required environment variables; `DB_NAME` defaults to `telegram_cloud`. Generate the encryption key locally using the command in Configuration, then save it as the `encryption-key` secret. Provision MongoDB separately; the encrypted user session is stored there.
-- VPS: keep `~/.hr-stream` on persistent storage, run behind HTTPS, and supervise `uvicorn app.main:app --host 0.0.0.0 --port 8000`.
 
-All non-secret tuning values (stream chunk size, concurrent streams, request limits, cache lifetime, upload cap, and signed-link TTL) use internal defaults in `app/config.py`; no additional environment settings are required. Rate limiting is process-local, so use one API process unless a shared limiter is added.
+### Python Deployments
+
+Python deployments use FastAPI, Telethon/MTProto, and MongoDB. They support large Telegram media within Telegram account/API limits and stream byte ranges through MTProto in chunks. Configure `API_ID`, `API_HASH`, `BOT_TOKEN`, `OWNER_ID` or `ADMIN_IDS`, `STORAGE_CHANNEL_ID`, `DATABASE_URL`, and `ENCRYPTION_KEY`; set `BASE_URL` to the public HTTPS origin. `MONGO_URI` and `MONGO_DB_URL` are accepted database aliases.
+
+- Docker: `docker build -t hr-stream .` then run the image with credentials as runtime environment variables. `.env` is not copied into the image. The image runs as a non-root user and starts through `start.sh`. Mount persistent storage at `/home/app/.hr-stream` if the topic archive needs to survive restarts; the logged-in user session is encrypted in MongoDB.
+- Render: use `render.yaml`, set its environment values, and provision MongoDB separately. The manifest defaults to polling and provisions a persistent disk for local session/archive state.
+- Koyeb: use `koyeb.yaml` with the Dockerfile and set the referenced secrets (`api-id`, `api-hash`, `bot-token`, `admin-ids`, `mongo-uri`, `encryption-key`, and `storage-channel-id`). The Mongo secret maps to `DATABASE_URL`. Set `BASE_URL` after the service hostname is assigned. MongoDB stores the encrypted user session; attach persistent storage for `TOPIC_ARCHIVE_PATH` if topic history must persist.
+- VPS or another Python host: install Python 3.11+, run `pip install -r requirements.txt`, configure environment variables, and start with `sh start.sh` or `uvicorn app.main:app --host 0.0.0.0 --port "$PORT"`. Put the service behind HTTPS. Run one application process: the rate limiter and upload coordination are process-local, and one Telethon session must not be opened by multiple workers.
+
+### Python Webhook Setup
+
+Set `DEPLOYMENT_MODE=webhook`, `WEBHOOK_URL=https://your-domain/telegram/webhook`, `WEBHOOK_SECRET` to a random 1-256 character value, and `BASE_URL=https://your-domain`. The FastAPI startup registers the URL with Telegram; the webhook endpoint checks Telegram's `X-Telegram-Bot-Api-Secret-Token` header. Keep the bot in exactly one active update mode. Switching back to polling clears the registered Bot API webhook. Provision the encrypted user session in polling mode first if Python streaming is required.
+
+### Cloudflare Workers
+
+Cloudflare uses the separate TypeScript adapter in `cloudflare/src/index.ts`, `wrangler.toml`, and D1 migrations. It does not import or attempt to run Python, Telethon, or Pyrogram. Create D1, put the returned database ID in `wrangler.toml`, then apply the schema and deploy:
+
+```sh
+npx wrangler d1 create hr-stream
+npx wrangler d1 migrations apply hr-stream --remote
+npx wrangler secret put BOT_TOKEN
+npx wrangler secret put OWNER_ID
+npx wrangler secret put STORAGE_CHANNEL_ID
+npx wrangler secret put WEBHOOK_SECRET
+npx wrangler secret put LINK_SECRET
+npx wrangler secret put BASE_URL
+npx wrangler deploy
+```
+
+Set `BASE_URL` to the deployed Worker origin. Set `BOT_TOKEN`, `WEBHOOK_URL=https://your-worker-host/telegram/webhook`, and `WEBHOOK_SECRET` in the local environment used to register the webhook, then run `node cloudflare/set-webhook.mjs`. The script reports only success/failure and does not print the token. The Worker uses D1, accepts uploads only from `OWNER_ID`, and uses Telegram Bot API rather than MTProto. Telegram's hosted Bot API `getFile` download limit is 20 MiB: larger files can be copied into storage but return an explicit unsupported response when streamed. Worker range responses for supported files are bounded to 20 MiB; use Python/MTProto for large-file streaming, multi-user upload permissions, course/topic features, and deletion of older channel messages.
+
+## Testing Checklist
+
+Run the automated suite with `pip install -r requirements.txt pytest` and `PYTHONPATH=. pytest`. Tests cover configuration, signed access, upload metadata, API ranges, CMS behavior, and dashboard routes. Before production, also verify:
+
+- Polling startup, `/login`, restart/session restoration, `/status`, upload authorization, `/broadcast`, `/delete`, and provider health checks.
+- Webhook startup registration, valid/invalid secret headers, duplicate update delivery, file copy, original caption/filename/MIME/size/IDs, owner/admin command access, and recovery after a failed update.
+- `GET`, `HEAD`, open-ended and suffix ranges, valid `206`, invalid `416`, seek/pause/resume/fullscreen, MIME and content length, cancellation/disconnect, and a large file that is streamed without full in-memory buffering.
+- Permanent player and download links without exposing Telegram credentials; confirm owner bans and file deletion revoke access. Confirm temporary API links expire and revoked API keys stop working.
+- Cloudflare D1 migrations, secret configuration, webhook registration, owner-only command behavior, under-20-MiB playback/ranges, explicit failure for files over 20 MiB, and deletion behavior for channel messages older than Bot API's deletion window.
+- Render/Koyeb environment configuration, HTTPS public URL, MongoDB connectivity, restart behavior, and persistent topic archive storage if enabled.
 
 ## Tests
 

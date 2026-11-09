@@ -1,10 +1,13 @@
 import asyncio
 import re
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 
 import httpx
 import pytest
+from pymongo.errors import DuplicateKeyError
 
+from app import webhook
 from app.main import START_COMMAND_PATTERN, MetadataCache, SlidingLimiter, app, configure_bot_commands, settings, upload_confirmation, user_can_upload, validate_public_base_url
 from app.security import create_owner_permanent_url, create_owner_playback_url, derive_admin_token, derive_playback_secret, hash_api_key
 
@@ -337,6 +340,63 @@ def test_telegram_command_menu_is_registered():
         "start", "help", "upload", "mystorage", "search", "delete", "stats", "broadcast", "cancel",
         "courses", "continue", "update", "login", "logout", "status", "resend",
     }
+
+
+def test_python_webhook_authenticates_and_deduplicates_updates(monkeypatch):
+    class FakeWebhookUpdates:
+        def __init__(self):
+            self.records = []
+
+        async def insert_one(self, record):
+            if any(item["update_id"] == record["update_id"] for item in self.records):
+                raise DuplicateKeyError("duplicate update")
+            self.records.append(record)
+
+        async def find_one(self, query):
+            return next((item for item in self.records if item["update_id"] == query["update_id"]), None)
+
+        async def update_one(self, query, update):
+            record = await self.find_one(query)
+            if record:
+                record.update(update.get("$set", {}))
+
+    class FakeTelegramAPI:
+        def __init__(self):
+            self.messages = []
+
+        async def send_message(self, chat_id, text):
+            self.messages.append((chat_id, text))
+
+    async def run():
+        configured_app(make_key())
+        app.state.database.webhook_updates = FakeWebhookUpdates()
+        app.state.telegram_api = FakeTelegramAPI()
+        monkeypatch.setattr(webhook, "settings", replace(webhook.settings, webhook_secret="expected-secret"))
+        update = {
+            "update_id": 987,
+            "message": {
+                "from": {"id": 42, "username": "learner"},
+                "chat": {"id": 42, "type": "private"},
+                "text": "/start",
+            },
+        }
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            rejected = await client.post("/telegram/webhook", json=update, headers={
+                "X-Telegram-Bot-Api-Secret-Token": "wrong-secret",
+            })
+            accepted = await client.post("/telegram/webhook", json=update, headers={
+                "X-Telegram-Bot-Api-Secret-Token": "expected-secret",
+            })
+            duplicate = await client.post("/telegram/webhook", json=update, headers={
+                "X-Telegram-Bot-Api-Secret-Token": "expected-secret",
+            })
+        assert rejected.status_code == 401
+        assert accepted.status_code == 200
+        assert duplicate.status_code == 200
+        assert len(app.state.telegram_api.messages) == 1
+
+    asyncio.run(run())
 
 
 def test_admin_can_save_public_playback_origin():

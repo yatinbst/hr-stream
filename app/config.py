@@ -25,7 +25,7 @@ def _integer_setting(name: str) -> int:
 def _admin_id_settings() -> tuple[int, ...]:
     value = os.getenv("ADMIN_IDS", "").strip()
     if not value:
-        legacy_admin_id = _integer_setting("ADMIN_ID") or _integer_setting("OWNER_ID")
+        legacy_admin_id = _integer_setting("OWNER_ID") or _integer_setting("ADMIN_ID")
         return (legacy_admin_id,) if legacy_admin_id else ()
     try:
         admin_ids = tuple(dict.fromkeys(int(item.strip()) for item in value.split(",")))
@@ -81,7 +81,7 @@ class Settings:
             ("API_HASH", self.api_hash),
             ("BOT_TOKEN", self.bot_token),
             ("ADMIN_IDS", self.admin_ids or ((self.admin_id,) if self.admin_id else ())),
-            ("MONGO_URI", self.mongo_db_url),
+            ("DATABASE_URL", self.mongo_db_url),
             ("STORAGE_CHANNEL_ID", self.storage_channel_id),
             ("DB_NAME", self.mongo_db_name),
             ("ENCRYPTION_KEY", self.encryption_key),

@@ -227,13 +227,18 @@ async function handleMessage(env: Env, message: Record<string, any>, context: Ex
     metadata,
     uploaded_at: now,
   };
-  await env.DB.prepare(
-    "INSERT INTO files (file_id, owner_id, chat_id, message_id, telegram_file_id, file_unique_id, source_chat_id, source_message_id, source_file_unique_id, file_size, mime_type, filename, caption, metadata, uploaded_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-  ).bind(
-    record.file_id, record.owner_id, record.chat_id, record.message_id, record.telegram_file_id,
-    record.file_unique_id, record.source_chat_id, record.source_message_id, record.source_file_unique_id,
-    record.file_size, record.mime_type, record.filename, record.caption, record.metadata, record.uploaded_at,
-  ).run();
+  try {
+    await env.DB.prepare(
+      "INSERT INTO files (file_id, owner_id, chat_id, message_id, telegram_file_id, file_unique_id, source_chat_id, source_message_id, source_file_unique_id, file_size, mime_type, filename, caption, metadata, uploaded_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+    ).bind(
+      record.file_id, record.owner_id, record.chat_id, record.message_id, record.telegram_file_id,
+      record.file_unique_id, record.source_chat_id, record.source_message_id, record.source_file_unique_id,
+      record.file_size, record.mime_type, record.filename, record.caption, record.metadata, record.uploaded_at,
+    ).run();
+  } catch {
+    try { await telegramCall(env, "deleteMessage", { chat_id: record.chat_id, message_id: record.message_id }); } catch { /* Leave cleanup to channel administration. */ }
+    throw new Error("Could not save uploaded file metadata");
+  }
 
   const signature = await fileSignature(fileId, userId, env.LINK_SECRET);
   const url = new URL(env.BASE_URL);
@@ -260,6 +265,29 @@ function parseRange(value: string, size: number): [number, number] | null {
   }
   if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < 0 || start >= size || end < start) return null;
   return [start, Math.min(end, size - 1)];
+}
+
+async function readBounded(body: ReadableStream<Uint8Array>, maximum: number): Promise<Uint8Array> {
+  const reader = body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.byteLength;
+    if (total > maximum) {
+      await reader.cancel();
+      throw new Error("Telegram response exceeds the Worker download limit");
+    }
+    chunks.push(value);
+  }
+  const result = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    result.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return result;
 }
 
 async function loadAuthorizedFile(request: Request, env: Env, fileId: string): Promise<FileRecord | Response> {
@@ -305,7 +333,12 @@ async function serveFile(request: Request, env: Env, record: FileRecord, downloa
   if (!parsed) return new Response(upstream.body, { headers });
 
   const [start, end] = parsed;
-  const bytes = await upstream.arrayBuffer();
+  let bytes: Uint8Array;
+  try {
+    bytes = await readBounded(upstream.body, MAX_BOT_API_DOWNLOAD);
+  } catch {
+    return jsonResponse({ error: "Telegram response exceeds the Worker download limit" }, 502);
+  }
   const expectedLength = record.file_size;
   if (bytes.byteLength !== expectedLength) return jsonResponse({ error: "Telegram returned an incomplete file" }, 502);
   const body = bytes.slice(start, end + 1);
@@ -336,7 +369,7 @@ export default {
     const url = new URL(request.url);
     if (request.method === "GET" && url.pathname === "/health") return jsonResponse({ status: "ok" });
     if (request.method === "POST" && url.pathname === "/telegram/webhook") {
-      if (!constantTimeEqual(request.headers.get("x-telegram-bot-api-secret-token") ?? "", env.WEBHOOK_SECRET ?? "")) {
+      if (!env.WEBHOOK_SECRET || !constantTimeEqual(request.headers.get("x-telegram-bot-api-secret-token") ?? "", env.WEBHOOK_SECRET)) {
         return jsonResponse({ error: "Unauthorized" }, 401);
       }
       let update: Record<string, any>;
@@ -349,7 +382,7 @@ export default {
         const previous = await env.DB.prepare("SELECT status, created_at FROM updates WHERE update_id = ?").bind(updateId).first<{ status: string; created_at: string }>();
         if (previous?.status === "completed") return jsonResponse({ ok: true });
         if (previous?.status === "processing" && Date.now() - Date.parse(previous.created_at) < 300_000) {
-          return jsonResponse({ ok: true });
+          return jsonResponse({ error: "Update is still processing" }, 503);
         }
         await env.DB.prepare("UPDATE updates SET status = 'processing', created_at = ? WHERE update_id = ?")
           .bind(new Date().toISOString(), updateId).run();

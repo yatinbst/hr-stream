@@ -138,7 +138,17 @@ async def _handle_message(request: Request, message: dict) -> None:
             record = await request.app.state.storage.store_webhook_message(
                 message, user_id, request.app.state.telegram_api
             )
-            await database.files.update_one({"file_id": record["file_id"]}, {"$setOnInsert": record}, upsert=True)
+            try:
+                await database.files.update_one({"file_id": record["file_id"]}, {"$setOnInsert": record}, upsert=True)
+            except DuplicateKeyError:
+                existing = await database.files.find_one({
+                    "owner_id": user_id,
+                    "source_file_unique_id": record.get("source_file_unique_id"),
+                })
+                if not existing:
+                    raise
+                await request.app.state.telegram_api.delete_message(record["chat_id"], record["message_id"])
+                record = existing
         await database.upload_logs.insert_one({
             "file_id": record["file_id"],
             "owner_id": user_id,
@@ -188,8 +198,12 @@ async def telegram_webhook(request: Request):
         })
     except DuplicateKeyError:
         previous = await database.webhook_updates.find_one({"update_id": update_id})
-        if previous and previous.get("status") in {"processing", "completed"}:
+        if previous and previous.get("status") == "completed":
             return {"ok": True}
+        if previous and previous.get("status") == "processing":
+            created_at = previous.get("created_at")
+            if created_at and (datetime.now(timezone.utc) - created_at).total_seconds() < 300:
+                raise HTTPException(status_code=503, detail="Update is still being processed")
         await database.webhook_updates.update_one(
             {"update_id": update_id},
             {"$set": {"status": "processing", "created_at": datetime.now(timezone.utc)}},
