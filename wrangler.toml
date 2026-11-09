@@ -1,0 +1,10 @@
+name = "hr-stream-worker"
+main = "cloudflare/src/index.ts"
+compatibility_date = "2026-10-01"
+workers_dev = true
+
+[[d1_databases]]
+binding = "DB"
+database_name = "hr-stream"
+database_id = "replace-with-id-from-wrangler-d1-create"
+migrations_dir = "cloudflare/migrations"

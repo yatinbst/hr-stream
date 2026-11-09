@@ -37,8 +37,24 @@ def create_owner_playback_url(file_id: str, owner_id: int, base_url: str, expire
     )
 
 
+def create_owner_permanent_url(
+    file_id: str,
+    owner_id: int,
+    base_url: str,
+    secret: str,
+    path: str,
+    extra_query: str = "",
+) -> str:
+    owner_key = f"owner:{owner_id}"
+    signature = sign_playback(file_id, owner_key, 0, secret)
+    query = f"owner={owner_id}&expires=0&permanent=1&sig={signature}"
+    if extra_query:
+        query += "&" + extra_query.lstrip("&")
+    return f"{base_url.rstrip('/')}/{path.lstrip('/')}?{query}"
+
+
 def verify_playback(file_id: str, key_id: str, expires_at: int, signature: str, secret: str) -> bool:
-    if expires_at <= int(time.time()):
+    if expires_at and expires_at <= int(time.time()):
         return False
     expected = sign_playback(file_id, key_id, expires_at, secret)
     return hmac.compare_digest(expected, signature)

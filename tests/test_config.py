@@ -59,6 +59,39 @@ def test_supports_legacy_admin_and_mongo_environment_names(monkeypatch):
     assert settings.mongo_db_url == "mongodb://localhost:27017/legacy"
 
 
+def test_supports_database_url_owner_id_and_runtime_settings(monkeypatch):
+    set_valid_environment(monkeypatch)
+    monkeypatch.delenv("ADMIN_IDS")
+    monkeypatch.setenv("ADMIN_ID", "")
+    monkeypatch.setenv("OWNER_ID", "7654321")
+    monkeypatch.setenv("DATABASE_URL", "mongodb://localhost:27017/new-name")
+    monkeypatch.setenv("DEPLOYMENT_MODE", "webhook")
+    monkeypatch.setenv("WEBHOOK_URL", "https://stream.example.com/telegram/webhook")
+    monkeypatch.setenv("WEBHOOK_SECRET", "webhook_secret-123")
+    monkeypatch.setenv("BASE_URL", "https://stream.example.com/")
+    monkeypatch.setenv("PORT", "9000")
+
+    settings = Settings.from_environment()
+
+    settings.validate_runtime()
+    assert settings.admin_id == 7654321
+    assert settings.mongo_db_url == "mongodb://localhost:27017/new-name"
+    assert settings.deployment_mode == "webhook"
+    assert settings.webhook_url == "https://stream.example.com/telegram/webhook"
+    assert settings.base_url == "https://stream.example.com"
+    assert settings.port == 9000
+
+
+def test_webhook_mode_requires_https_url_and_secret(monkeypatch):
+    set_valid_environment(monkeypatch)
+    monkeypatch.setenv("DEPLOYMENT_MODE", "webhook")
+    monkeypatch.setenv("WEBHOOK_URL", "http://stream.example.com/telegram/webhook")
+    monkeypatch.setenv("WEBHOOK_SECRET", "secret")
+
+    with pytest.raises(ConfigurationError, match="WEBHOOK_URL must use HTTPS"):
+        Settings.from_environment().validate_runtime()
+
+
 def test_missing_values_report_required_environment_names():
     with pytest.raises(ConfigurationError, match="API_ID.*API_HASH.*BOT_TOKEN.*ADMIN_IDS.*MONGO_URI.*STORAGE_CHANNEL_ID.*ENCRYPTION_KEY"):
         Settings(0, "", "", 0, "", 0).validate_runtime()

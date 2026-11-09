@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <title>{{FILENAME}}</title>
+  <style>
+    :root { color-scheme: dark; font-family: system-ui, sans-serif; background: #111; color: #f5f5f5; }
+    * { box-sizing: border-box; }
+    body { margin: 0; min-height: 100vh; display: grid; place-items: center; }
+    main { width: min(100%, 1120px); padding: 24px; }
+    h1 { margin: 0 0 16px; font-size: 20px; font-weight: 600; overflow-wrap: anywhere; }
+    video { display: block; width: 100%; max-height: 78vh; background: #000; }
+    a { display: inline-block; margin-top: 16px; color: #91d6c3; }
+    @media (max-width: 600px) { main { padding: 12px; } video { max-height: 70vh; } }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>{{FILENAME}}</h1>
+    <video controls playsinline preload="metadata" src="{{STREAM_URL}}"></video>
+    <a href="{{DOWNLOAD_URL}}">Download file</a>
+  </main>
+</body>
+</html>

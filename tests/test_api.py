@@ -6,7 +6,7 @@ import httpx
 import pytest
 
 from app.main import START_COMMAND_PATTERN, MetadataCache, SlidingLimiter, app, configure_bot_commands, settings, upload_confirmation, user_can_upload, validate_public_base_url
-from app.security import create_owner_playback_url, derive_admin_token, derive_playback_secret, hash_api_key
+from app.security import create_owner_permanent_url, create_owner_playback_url, derive_admin_token, derive_playback_secret, hash_api_key
 
 
 class FakeCollection:
@@ -195,6 +195,36 @@ def test_owner_signed_stream_url_works_and_is_owner_scoped():
     asyncio.run(run())
 
 
+def test_permanent_owner_player_and_download_links_are_signed_and_range_compatible():
+    async def run():
+        configured_app(make_key())
+        secret = derive_playback_secret(settings.api_hash, settings.bot_token)
+        player_url = create_owner_permanent_url("file-1", 42, "http://test", secret, "/watch/file-1")
+        stream_url = create_owner_permanent_url(
+            "file-1", 42, "http://test", secret, "/api/v1/stream/file-1"
+        )
+        download_url = create_owner_permanent_url(
+            "file-1", 42, "http://test", secret, "/api/v1/stream/file-1", "download=1"
+        )
+        player_path, player_query = player_url.removeprefix("http://test").split("?", 1)
+        stream_path, stream_query = stream_url.removeprefix("http://test").split("?", 1)
+        download_path, download_query = download_url.removeprefix("http://test").split("?", 1)
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            player = await client.get(f"{player_path}?{player_query}")
+            streamed = await client.get(f"{stream_path}?{stream_query}", headers={"Range": "bytes=2-5"})
+            downloaded = await client.get(f"{download_path}?{download_query}", headers={"Range": "bytes=2-5"})
+        assert player.status_code == 200
+        assert "<video controls" in player.text
+        assert "/api/v1/stream/file-1?owner=42&amp;expires=0&amp;permanent=1" in player.text
+        assert streamed.status_code == 206
+        assert streamed.content == b"2345"
+        assert downloaded.status_code == 206
+        assert downloaded.headers["content-disposition"].startswith("attachment;")
+
+    asyncio.run(run())
+
+
 def test_banned_user_loses_api_key_and_signed_stream_access():
     async def run():
         configured_app(make_key())
@@ -304,7 +334,7 @@ def test_telegram_command_menu_is_registered():
 
     request = asyncio.run(run())
     assert {command.command for command in request.commands} == {
-        "start", "help", "upload", "mystorage", "search", "delete", "stats", "cancel",
+        "start", "help", "upload", "mystorage", "search", "delete", "stats", "broadcast", "cancel",
         "courses", "continue", "update", "login", "logout", "status", "resend",
     }
 

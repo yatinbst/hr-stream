@@ -2,15 +2,13 @@ import asyncio
 import hmac
 import logging
 import re
-import time
-import uuid
 from datetime import datetime, timezone
 
 from fastapi import APIRouter, HTTPException, Request
 from pymongo.errors import DuplicateKeyError
 
 from app.config import get_settings
-from app.security import create_owner_playback_url, derive_playback_secret
+from app.security import create_owner_permanent_url, derive_playback_secret
 
 router = APIRouter()
 logger = logging.getLogger("hr_stream.webhook")
@@ -144,16 +142,21 @@ async def _handle_message(request: Request, message: dict) -> None:
             "created_at": datetime.now(timezone.utc),
             "status": "completed",
         })
-        expires = int(time.time()) + 3600
-        stream_url = create_owner_playback_url(
-            record["file_id"], user_id, settings.base_url, expires,
-            derive_playback_secret(settings.api_hash, settings.bot_token),
+        setting = await database.system_settings.find_one({"_id": "public_base_url"})
+        base_url = setting.get("value", settings.base_url) if setting else settings.base_url
+        playback_secret = derive_playback_secret(settings.api_hash, settings.bot_token)
+        player_url = create_owner_permanent_url(
+            record["file_id"], user_id, base_url, playback_secret, f"/watch/{record['file_id']}"
+        )
+        download_url = create_owner_permanent_url(
+            record["file_id"], user_id, base_url, playback_secret,
+            f"/api/v1/stream/{record['file_id']}", "download=1",
         )
         await _reply(
             request,
             chat_id,
             f"Stored: {record['filename']} ({record['file_size']} bytes)\n"
-            f"File ID: {record['file_id']}\nStream URL (expires in 1 hour): {stream_url}",
+            f"File ID: {record['file_id']}\nPlayer URL (permanent): {player_url}\nDownload URL: {download_url}",
         )
     except ValueError as exc:
         await _reply(request, chat_id, str(exc))

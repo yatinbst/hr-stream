@@ -58,6 +58,15 @@ class FakeMtprotoClient:
         )
 
 
+class FakeBotAPI:
+    def __init__(self):
+        self.copy_args = None
+
+    async def copy_message(self, chat_id, from_chat_id, message_id):
+        self.copy_args = (chat_id, from_chat_id, message_id)
+        return {"message_id": 77}
+
+
 def make_message(size=10):
     document = SimpleNamespace(
         id=1234,
@@ -135,5 +144,40 @@ def test_upload_over_limit_is_rejected_before_download():
         assert not bot_client.download_called
         assert not bot_client.send_called
         assert not mtproto_client.send_called
+
+    asyncio.run(run())
+
+
+def test_webhook_copy_preserves_bot_api_identifiers_and_caption():
+    async def run():
+        api = FakeBotAPI()
+        storage = TelegramStorage(None, None, -100123, 1024)
+        storage.database = SimpleNamespace(files=FakeFiles())
+        message = {
+            "message_id": 55,
+            "chat": {"id": 42},
+            "caption": "Original caption",
+            "video": {
+                "file_id": "telegram-file-id",
+                "file_unique_id": "telegram-unique-id",
+                "file_size": 10,
+                "mime_type": "video/mp4",
+                "file_name": "lesson.mp4",
+                "duration": 12,
+                "width": 640,
+                "height": 360,
+            },
+        }
+
+        record = await storage.store_webhook_message(message, 42, api)
+
+        assert api.copy_args == (-100123, 42, 55)
+        assert record["chat_id"] == -100123
+        assert record["message_id"] == 77
+        assert record["telegram_file_id"] == "telegram-file-id"
+        assert record["file_unique_id"] == "telegram-unique-id"
+        assert record["source_file_unique_id"] == "telegram-unique-id"
+        assert record["caption"] == "Original caption"
+        assert record["metadata"]["attributes"]["duration"] == 12
 
     asyncio.run(run())

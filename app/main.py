@@ -1,4 +1,5 @@
 import asyncio
+import html
 import json
 import logging
 import os
@@ -12,7 +13,7 @@ from pathlib import Path
 from urllib.parse import quote, urlparse, urlsplit
 
 from fastapi import FastAPI, HTTPException, Request, Response
-from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, StreamingResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, StreamingResponse
 from pydantic import BaseModel, Field
 from cryptography.fernet import Fernet
 from telethon import TelegramClient, events, functions, types
@@ -37,6 +38,7 @@ from app.security import (
     derive_admin_token,
     derive_playback_secret,
     create_owner_playback_url,
+    create_owner_permanent_url,
     generate_api_key,
     hash_api_key,
     sign_playback,
@@ -190,16 +192,26 @@ async def public_base_url(database) -> str:
     return setting.get("value", settings.base_url) if setting else settings.base_url
 
 
-def upload_confirmation(record: dict, stream_url: str, base_url: str) -> str:
+def upload_confirmation(
+    record: dict,
+    stream_url: str,
+    base_url: str,
+    download_url: str | None = None,
+    permanent: bool = False,
+) -> str:
     public_url_notice = (
         "\nSet the deployed HTTPS origin in the admin dashboard before sharing this link."
         if base_url == DEFAULT_PUBLIC_BASE_URL
         else ""
     )
-    return (
+    link_label = "Player URL (permanent)" if permanent else "Stream URL (expires in 1 hour)"
+    message = (
         f"Stored: {record['filename']} ({record['file_size']} bytes)\n"
-        f"File ID: {record['file_id']}\nStream URL (expires in 1 hour): {stream_url}{public_url_notice}"
+        f"File ID: {record['file_id']}\n{link_label}: {stream_url}"
     )
+    if download_url:
+        message += f"\nDownload URL: {download_url}"
+    return message + public_url_notice
 
 
 def _is_expired(expires_at: datetime | None, now: datetime | None = None) -> bool:
@@ -265,7 +277,7 @@ async def _api_key_from_request(request: Request) -> dict:
 
 
 async def authorize(request: Request, permission: str, file_id: str | None = None, allow_signed: bool = False) -> dict:
-    signed_parameters = {"key", "owner", "expires", "sig"}.intersection(request.query_params.keys())
+    signed_parameters = {"key", "owner", "expires", "permanent", "sig"}.intersection(request.query_params.keys())
     if allow_signed and signed_parameters:
         owner_value = request.query_params.get("owner")
         expires = request.query_params.get("expires", "")
@@ -275,6 +287,9 @@ async def authorize(request: Request, permission: str, file_id: str | None = Non
                 owner_id = int(owner_value)
                 expiry = int(expires)
             except ValueError:
+                raise HTTPException(status_code=401, detail="Invalid or expired playback link")
+            permanent = request.query_params.get("permanent") == "1"
+            if permanent != (expiry == 0):
                 raise HTTPException(status_code=401, detail="Invalid or expired playback link")
             owner_key = f"owner:{owner_id}"
             if not verify_playback(
@@ -464,6 +479,7 @@ async def configure_bot_commands(client: TelegramClient) -> None:
         types.BotCommand(command="search", description="Search your stored files"),
         types.BotCommand(command="delete", description="Delete one of your files"),
         types.BotCommand(command="stats", description="Show your storage statistics"),
+        types.BotCommand(command="broadcast", description="Admin: broadcast a message"),
         types.BotCommand(command="cancel", description="Cancel the active upload"),
         types.BotCommand(command="courses", description="Browse published courses"),
         types.BotCommand(command="continue", description="Continue recent course content"),
@@ -500,6 +516,29 @@ async def courses_admin_page():
 @app.get("/learn", include_in_schema=False)
 async def public_course_page():
     return FileResponse(Path(__file__).parent / "static" / "learn.html")
+
+
+@app.get("/watch/{file_id}", include_in_schema=False)
+async def watch_page(file_id: str, request: Request):
+    if request.query_params.get("permanent") != "1":
+        raise HTTPException(status_code=401, detail="A signed playback link is required")
+    key_record = await authorize(request, "stream", file_id, allow_signed=True)
+    owner_id = key_record.get("owner_id")
+    signature = request.query_params.get("sig", "")
+    if owner_id is None or not signature:
+        raise HTTPException(status_code=401, detail="A signed playback link is required")
+    record = await get_file_record(request, file_id)
+    if not record:
+        raise HTTPException(status_code=404, detail="File not found")
+    _check_file_access(key_record, record)
+    query = f"owner={owner_id}&expires=0&permanent=1&sig={signature}"
+    stream_url = f"/api/v1/stream/{quote(file_id)}?{query}"
+    download_url = f"{stream_url}&download=1"
+    template = (Path(__file__).parent / "static" / "player.html").read_text(encoding="utf-8")
+    page = template.replace("{{FILENAME}}", html.escape(record["filename"], quote=True))
+    page = page.replace("{{STREAM_URL}}", html.escape(stream_url, quote=True))
+    page = page.replace("{{DOWNLOAD_URL}}", html.escape(download_url, quote=True))
+    return HTMLResponse(page, headers={"Cache-Control": "private, no-store", "Referrer-Policy": "no-referrer"})
 
 
 @app.get("/health")
@@ -556,7 +595,7 @@ async def stream_file(file_id: str, request: Request):
     headers = {
         "Accept-Ranges": "bytes",
         "Content-Length": str(length),
-        "Content-Disposition": f"inline; filename*=UTF-8''{quote(record['filename'])}",
+        "Content-Disposition": f"{'attachment' if request.query_params.get('download') == '1' else 'inline'}; filename*=UTF-8''{quote(record['filename'])}",
         "Cache-Control": "private, no-store",
         "X-Content-Type-Options": "nosniff",
     }
@@ -830,7 +869,7 @@ def register_bot_handlers(application: FastAPI) -> None:
         message = "Commands: /upload, /mystorage, /search query, /delete FILE_ID, /stats, /cancel, /courses, /continue, /update (chat admins only), /help."
         admin_ids = settings.admin_ids or ((settings.admin_id,) if settings.admin_id else ())
         if event.is_private and event.sender_id in admin_ids:
-            message += " Admin: /login, /logout, /status, /resend."
+            message += " Admin: /login, /logout, /status, /resend, /broadcast message."
             if event.sender_id == settings.admin_id:
                 message += " Super-admin: /admin_token, /course_new, /course_publish, /subject_new."
         await event.reply(message)
@@ -871,8 +910,13 @@ def register_bot_handlers(application: FastAPI) -> None:
 
     @client.on(events.NewMessage(pattern=r"^/delete(?:@\w+)?\s+([a-fA-F0-9]{32})$", incoming=True))
     async def delete_handler(event):
+        if not event.is_private:
+            return
         file_id = event.pattern_match.group(1)
-        record = await database.files.find_one({"file_id": file_id, "owner_id": event.sender_id})
+        query = {"file_id": file_id}
+        if event.sender_id not in (settings.admin_ids or ((settings.admin_id,) if settings.admin_id else ())):
+            query["owner_id"] = event.sender_id
+        record = await database.files.find_one(query)
         if not record:
             await event.reply("File not found in your storage.")
             return
@@ -894,6 +938,27 @@ def register_bot_handlers(application: FastAPI) -> None:
             {"$group": {"_id": None, "bytes": {"$sum": "$file_size"}}},
         ]).to_list(1)
         await event.reply(f"Files: {count}\nStored bytes: {stats[0]['bytes'] if stats else 0}")
+
+    @client.on(events.NewMessage(pattern=r"^/broadcast(?:@\w+)?(?:\s+(.+))?$", incoming=True))
+    async def broadcast_handler(event):
+        admin_ids = settings.admin_ids or ((settings.admin_id,) if settings.admin_id else ())
+        if not event.is_private or event.sender_id not in admin_ids:
+            return
+        announcement = (event.pattern_match.group(1) or "").strip()
+        if not announcement:
+            await event.reply("Usage: /broadcast message")
+            return
+        await event.reply("Broadcast started.")
+        delivered = 0
+        failed = 0
+        async for user in database.users.find({}, {"telegram_user_id": 1}):
+            try:
+                await client.send_message(user["telegram_user_id"], announcement)
+                delivered += 1
+            except Exception:
+                failed += 1
+            await asyncio.sleep(0.04)
+        await event.reply(f"Broadcast complete. Delivered: {delivered}; failed: {failed}.")
 
     @client.on(events.NewMessage(pattern=r"^/cancel(?:@\w+)?$", incoming=True))
     async def cancel_handler(event):
@@ -939,15 +1004,15 @@ def register_bot_handlers(application: FastAPI) -> None:
             await database.files.update_one({"file_id": record["file_id"]}, {"$setOnInsert": record}, upsert=True)
             await database.upload_logs.insert_one({"file_id": record["file_id"], "owner_id": user_id, "created_at": datetime.now(timezone.utc), "status": "completed"})
             base_url = await public_base_url(database)
-            expires = int(time.time()) + SIGNED_URL_TTL_SECONDS
-            stream_url = create_owner_playback_url(
-                record["file_id"],
-                user_id,
-                base_url,
-                expires,
-                derive_playback_secret(settings.api_hash, settings.bot_token),
+            playback_secret = derive_playback_secret(settings.api_hash, settings.bot_token)
+            player_url = create_owner_permanent_url(
+                record["file_id"], user_id, base_url, playback_secret, f"/watch/{record['file_id']}"
             )
-            await status_message.edit(upload_confirmation(record, stream_url, base_url))
+            download_url = create_owner_permanent_url(
+                record["file_id"], user_id, base_url, playback_secret,
+                f"/api/v1/stream/{record['file_id']}", "download=1",
+            )
+            await status_message.edit(upload_confirmation(record, player_url, base_url, download_url, permanent=True))
         except asyncio.CancelledError:
             await status_message.edit("Upload cancelled. A partially completed Telegram upload, if any, was not added to your catalog.")
         except Exception as exc:
