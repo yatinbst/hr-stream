@@ -40,6 +40,177 @@ interface FileRecord {
   uploaded_at: string;
 }
 
+const ADMIN_PAGE = `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <title>HR Stream Admin</title>
+  <style>
+    :root { color-scheme: light; font-family: system-ui, sans-serif; color: #172521; background: #f2f6f3; }
+    * { box-sizing: border-box; }
+    body { margin: 0; min-height: 100vh; }
+    header { display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 18px max(20px, calc((100% - 1120px) / 2)); background: #fff; border-bottom: 1px solid #dce5df; }
+    h1 { margin: 0; font-size: 20px; }
+    main { width: min(100%, 1120px); margin: 0 auto; padding: 24px 20px 40px; }
+    button, input, textarea { font: inherit; }
+    button { min-height: 40px; padding: 8px 13px; border: 1px solid #17684d; border-radius: 5px; background: #17684d; color: white; cursor: pointer; }
+    button.secondary { background: white; color: #17684d; }
+    button.danger { background: white; border-color: #ad3d35; color: #ad3d35; }
+    button:disabled { opacity: .55; cursor: wait; }
+    input, textarea { width: 100%; padding: 10px 12px; border: 1px solid #cbd8d0; border-radius: 5px; background: white; color: inherit; }
+    label { display: grid; gap: 6px; font-size: 14px; font-weight: 600; }
+    .toolbar, .search, .broadcast { display: flex; align-items: end; gap: 10px; }
+    .search input { max-width: 360px; }
+    .summary { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; margin: 20px 0 24px; }
+    .metric { padding: 16px; background: white; border: 1px solid #dce5df; border-radius: 6px; }
+    .metric span { display: block; color: #52635a; font-size: 13px; }
+    .metric strong { display: block; margin-top: 5px; font-size: 22px; overflow-wrap: anywhere; }
+    section { margin-top: 24px; }
+    h2 { margin: 0 0 12px; font-size: 17px; }
+    .table-wrap { overflow-x: auto; border: 1px solid #dce5df; border-radius: 6px; background: white; }
+    table { width: 100%; border-collapse: collapse; text-align: left; }
+    th, td { padding: 11px 12px; border-bottom: 1px solid #e8eee9; vertical-align: middle; }
+    th { color: #52635a; font-size: 12px; font-weight: 650; }
+    td { font-size: 14px; }
+    td.name { min-width: 210px; overflow-wrap: anywhere; }
+    td.actions { white-space: nowrap; }
+    td.actions a { margin-right: 10px; color: #17684d; }
+    .broadcast textarea { min-height: 80px; resize: vertical; }
+    .notice { min-height: 24px; margin: 12px 0; color: #52635a; }
+    .notice.error { color: #ad3d35; }
+    #login { max-width: 440px; margin: 64px auto; padding: 22px; background: white; border: 1px solid #dce5df; border-radius: 6px; }
+    #login h2 { margin-bottom: 6px; }
+    #dashboard[hidden], #login[hidden] { display: none; }
+    @media (max-width: 640px) {
+      header { padding: 14px 16px; }
+      main { padding: 18px 12px 30px; }
+      .summary { grid-template-columns: 1fr; gap: 8px; }
+      .metric { padding: 12px; }
+      .toolbar, .search, .broadcast { align-items: stretch; flex-direction: column; }
+      .search input { max-width: none; }
+      .table-wrap { border: 0; background: transparent; }
+      table { min-width: 680px; }
+    }
+  </style>
+</head>
+<body>
+  <header><h1>HR Stream / Storage</h1><button id="logout" class="secondary" hidden>Log out</button></header>
+  <main>
+    <form id="login">
+      <h2>Admin access</h2>
+      <p>In the bot's private chat, send <code>/admin_token</code> as the configured owner.</p>
+      <p id="login-notice" class="notice error" role="status"></p>
+      <label>Owner token<input id="token" type="password" autocomplete="current-password" required></label>
+      <p><button type="submit">Sign in</button></p>
+    </form>
+    <div id="dashboard" hidden>
+      <p id="notice" class="notice" role="status"></p>
+      <div class="summary">
+        <div class="metric"><span>Stored files</span><strong id="file-count">-</strong></div>
+        <div class="metric"><span>Stored bytes</span><strong id="file-bytes">-</strong></div>
+        <div class="metric"><span>Bot users</span><strong id="user-count">-</strong></div>
+      </div>
+      <section>
+        <div class="toolbar"><h2>Files</h2><form id="search" class="search"><label>Search filename<input id="query" type="search" maxlength="120"></label><button class="secondary" type="submit">Search</button></form></div>
+        <div class="table-wrap"><table><thead><tr><th>File</th><th>Type</th><th>Size</th><th>Uploaded</th><th>Actions</th></tr></thead><tbody id="files"></tbody></table></div>
+      </section>
+      <section>
+        <h2>Broadcast</h2>
+        <form id="broadcast" class="broadcast"><label>Message<textarea id="message" maxlength="4000" required></textarea></label><button type="submit">Send to users</button></form>
+      </section>
+    </div>
+  </main>
+  <script>
+    const login = document.getElementById('login');
+    const dashboard = document.getElementById('dashboard');
+    const notice = document.getElementById('notice');
+    const tokenInput = document.getElementById('token');
+    const logout = document.getElementById('logout');
+    let token = sessionStorage.getItem('hr-admin-token') || '';
+    function showNotice(text, error = false) { notice.textContent = text; notice.classList.toggle('error', error); }
+    function showDashboard(active) { login.hidden = active; dashboard.hidden = !active; logout.hidden = !active; }
+    function formatBytes(value) {
+      const bytes = Number(value) || 0;
+      if (bytes < 1024) return bytes + ' B';
+      const units = ['KB', 'MB', 'GB', 'TB'];
+      let size = bytes / 1024;
+      let index = 0;
+      while (size >= 1024 && index < units.length - 1) { size /= 1024; index += 1; }
+      return size.toFixed(1) + ' ' + units[index];
+    }
+    async function api(path, options = {}) {
+      const response = await fetch(path, {
+        ...options,
+        headers: { 'X-Admin-Token': token, ...(options.headers || {}) },
+      });
+      const result = await response.json().catch(() => ({}));
+      if (response.status === 401) throw new Error('Admin token is invalid or expired. Sign in again.');
+      if (!response.ok) throw new Error(result.error || 'Request failed.');
+      return result;
+    }
+    async function loadFiles() {
+      const result = await api('/api/admin/files?q=' + encodeURIComponent(document.getElementById('query').value));
+      const body = document.getElementById('files');
+      body.replaceChildren();
+      for (const file of result.files) {
+        const row = document.createElement('tr');
+        const name = document.createElement('td'); name.className = 'name'; name.textContent = file.filename;
+        const type = document.createElement('td'); type.textContent = file.mime_type;
+        const size = document.createElement('td'); size.textContent = formatBytes(file.file_size);
+        const date = document.createElement('td'); date.textContent = new Date(file.uploaded_at).toLocaleString();
+        const actions = document.createElement('td'); actions.className = 'actions';
+        const view = document.createElement('a'); view.href = file.player_url; view.target = '_blank'; view.rel = 'noopener noreferrer'; view.textContent = 'Play';
+        const remove = document.createElement('button'); remove.type = 'button'; remove.className = 'danger'; remove.textContent = 'Delete';
+        remove.addEventListener('click', async () => {
+          if (!confirm('Delete ' + file.filename + ' from Telegram storage?')) return;
+          try { await api('/api/admin/files/' + encodeURIComponent(file.file_id), { method: 'DELETE' }); await refresh(); showNotice('File deleted.'); }
+          catch (error) { showNotice(error.message, true); }
+        });
+        actions.append(view, remove); row.append(name, type, size, date, actions); body.append(row);
+      }
+      if (!result.files.length) { const row = document.createElement('tr'); const cell = document.createElement('td'); cell.colSpan = 5; cell.textContent = 'No files found.'; row.append(cell); body.append(row); }
+    }
+    async function refresh() {
+      try {
+        const summary = await api('/api/admin/summary');
+        document.getElementById('file-count').textContent = Number(summary.file_count).toLocaleString();
+        document.getElementById('file-bytes').textContent = formatBytes(summary.storage_bytes);
+        document.getElementById('user-count').textContent = Number(summary.user_count).toLocaleString();
+        await loadFiles();
+        showDashboard(true);
+      } catch (error) {
+        if (dashboard.hidden) {
+          document.getElementById('login-notice').textContent = error.message;
+        } else {
+          showNotice(error.message, true);
+        }
+        if (error.message.includes('token')) { token = ''; sessionStorage.removeItem('hr-admin-token'); showDashboard(false); }
+      }
+    }
+    login.addEventListener('submit', async (event) => {
+      event.preventDefault(); token = tokenInput.value.trim();
+      await refresh();
+      if (dashboard.hidden) tokenInput.value = '';
+      else sessionStorage.setItem('hr-admin-token', token);
+    });
+    logout.addEventListener('click', () => { token = ''; sessionStorage.removeItem('hr-admin-token'); tokenInput.value = ''; showDashboard(false); showNotice('Signed out.'); });
+    document.getElementById('search').addEventListener('submit', async (event) => { event.preventDefault(); try { await loadFiles(); } catch (error) { showNotice(error.message, true); } });
+    document.getElementById('broadcast').addEventListener('submit', async (event) => {
+      event.preventDefault();
+      const button = event.currentTarget.querySelector('button'); button.disabled = true;
+      try {
+        await api('/api/admin/broadcast', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ message: document.getElementById('message').value }) });
+        document.getElementById('message').value = ''; showNotice('Broadcast queued. Delivery may take time for large user lists.');
+      } catch (error) { showNotice(error.message, true); }
+      finally { button.disabled = false; }
+    });
+    if (token) { tokenInput.value = token; refresh(); }
+  </script>
+</body>
+</html>`;
+
 const MAX_BOT_API_DOWNLOAD = 20 * 1024 * 1024;
 
 async function deriveWebhookSecret(botToken: string): Promise<string> {
@@ -50,6 +221,22 @@ async function deriveWebhookSecret(botToken: string): Promise<string> {
     "HMAC", key, new TextEncoder().encode("hr-stream-webhook-v1"),
   );
   return Array.from(new Uint8Array(signature), (byte) => byte.toString(16).padStart(2, "0")).join("");
+}
+
+async function deriveAdminToken(botToken: string, ownerId: string): Promise<string> {
+  const key = await crypto.subtle.importKey(
+    "raw", new TextEncoder().encode(botToken), { name: "HMAC", hash: "SHA-256" }, false, ["sign"],
+  );
+  const signature = await crypto.subtle.sign(
+    "HMAC", key, new TextEncoder().encode(`hr-stream-admin:${ownerId}`),
+  );
+  return Array.from(new Uint8Array(signature), (byte) => byte.toString(16).padStart(2, "0")).join("");
+}
+
+async function isAdminRequest(request: Request, env: Env): Promise<boolean> {
+  const provided = request.headers.get("x-admin-token") ?? "";
+  if (!provided || !env.BOT_TOKEN || !env.OWNER_ID) return false;
+  return constantTimeEqual(provided, await deriveAdminToken(env.BOT_TOKEN, env.OWNER_ID));
 }
 
 function jsonResponse(body: unknown, status = 200): Response {
@@ -120,7 +307,108 @@ async function ensureTelegramWebhook(env: Env): Promise<boolean> {
     });
   }
   const verified = await telegramCall(env, "getWebhookInfo");
+  await telegramCall(env, "setMyCommands", {
+    commands: [
+      { command: "start", description: "Open your storage" },
+      { command: "help", description: "Show available commands" },
+      { command: "stats", description: "Show file statistics" },
+      { command: "delete", description: "Delete a stored file" },
+      { command: "status", description: "Show service status" },
+      { command: "admin_token", description: "Owner: open the web dashboard" },
+      { command: "broadcast", description: "Owner: broadcast a message" },
+    ],
+  });
   return verified.url === webhookUrl;
+}
+
+async function handleAdminApi(
+  request: Request,
+  env: Env,
+  context: ExecutionContext,
+  pathname: string,
+): Promise<Response | null> {
+  if (!pathname.startsWith("/api/admin/")) return null;
+  if (!await isAdminRequest(request, env)) return jsonResponse({ error: "Admin token required" }, 401);
+
+  if (request.method === "GET" && pathname === "/api/admin/summary") {
+    const [files, users] = await Promise.all([
+      env.DB.prepare("SELECT COUNT(*) AS file_count, COALESCE(SUM(file_size), 0) AS storage_bytes FROM files").first<{ file_count: number; storage_bytes: number }>(),
+      env.DB.prepare("SELECT COUNT(*) AS user_count FROM users").first<{ user_count: number }>(),
+    ]);
+    return jsonResponse({
+      file_count: Number(files?.file_count ?? 0),
+      storage_bytes: Number(files?.storage_bytes ?? 0),
+      user_count: Number(users?.user_count ?? 0),
+    });
+  }
+
+  if (request.method === "GET" && pathname === "/api/admin/files") {
+    const url = new URL(request.url);
+    const query = (url.searchParams.get("q") ?? "").trim().slice(0, 120);
+    const limit = Math.min(Math.max(Number(url.searchParams.get("limit")) || 100, 1), 200);
+    const offset = Math.max(Number(url.searchParams.get("offset")) || 0, 0);
+    const result = await env.DB.prepare(
+      "SELECT file_id, owner_id, chat_id, message_id, filename, mime_type, file_size, uploaded_at FROM files WHERE (? = '' OR instr(lower(filename), lower(?)) > 0) ORDER BY uploaded_at DESC LIMIT ? OFFSET ?",
+    ).bind(query, query, limit, offset).all<Pick<FileRecord, "file_id" | "owner_id" | "chat_id" | "message_id" | "filename" | "mime_type" | "file_size" | "uploaded_at">>();
+    const files = await Promise.all(result.results.map(async (file) => {
+      const signature = await fileSignature(file.file_id, file.owner_id, env.LINK_SECRET);
+      return {
+        ...file,
+        player_url: `/watch/${file.file_id}?owner=${file.owner_id}&sig=${signature}`,
+      };
+    }));
+    return jsonResponse({ files, limit, offset });
+  }
+
+  const fileMatch = /^\/api\/admin\/files\/([a-f\d]{32})$/i.exec(pathname);
+  if (request.method === "DELETE" && fileMatch) {
+    const record = await env.DB.prepare("SELECT * FROM files WHERE file_id = ?").bind(fileMatch[1]).first<FileRecord>();
+    if (!record) return jsonResponse({ error: "File not found" }, 404);
+    try {
+      await telegramCall(env, "deleteMessage", { chat_id: record.chat_id, message_id: record.message_id });
+    } catch {
+      return jsonResponse({ error: "Telegram could not delete this message. Older messages require Python MTProto mode." }, 502);
+    }
+    await env.DB.prepare("DELETE FROM files WHERE file_id = ?").bind(record.file_id).run();
+    return jsonResponse({ deleted: true, file_id: record.file_id });
+  }
+
+  if (request.method === "POST" && pathname === "/api/admin/broadcast") {
+    let payload: { message?: unknown };
+    try {
+      payload = await request.json() as { message?: unknown };
+    } catch {
+      return jsonResponse({ error: "Invalid request body" }, 400);
+    }
+    const message = typeof payload.message === "string" ? payload.message.trim() : "";
+    if (!message || message.length > 4000) return jsonResponse({ error: "Message must be 1-4000 characters" }, 422);
+    const userCount = await env.DB.prepare("SELECT COUNT(*) AS user_count FROM users").first<{ user_count: number }>();
+    if (Number(userCount?.user_count ?? 0) > 400) {
+      return jsonResponse({ error: "Cloudflare broadcast is limited to 400 users per request; use the Python deployment for larger lists." }, 413);
+    }
+    context.waitUntil((async () => {
+      let lastId = 0;
+      let delivered = 0;
+      let failed = 0;
+      while (true) {
+        const batch = await env.DB.prepare(
+          "SELECT telegram_user_id FROM users WHERE telegram_user_id > ? ORDER BY telegram_user_id LIMIT 100",
+        ).bind(lastId).all<{ telegram_user_id: number }>();
+        if (!batch.results.length) break;
+        for (const user of batch.results) {
+          lastId = user.telegram_user_id;
+          try { await sendMessage(env, user.telegram_user_id, message); delivered += 1; }
+          catch { failed += 1; }
+          await new Promise((resolve) => setTimeout(resolve, 50));
+        }
+        if (batch.results.length < 100) break;
+      }
+      await sendMessage(env, Number(env.OWNER_ID), `Broadcast complete. Delivered: ${delivered}; failed: ${failed}.`);
+    })());
+    return jsonResponse({ queued: true }, 202);
+  }
+
+  return jsonResponse({ error: "Admin endpoint not found" }, 404);
 }
 
 async function sendMessage(env: Env, chatId: number, text: string): Promise<void> {
@@ -153,7 +441,16 @@ async function handleMessage(env: Env, message: Record<string, any>, context: Ex
     return;
   }
   if (command === "/help") {
-    await sendMessage(env, chat.id, "Commands: /start, /help, /stats, /delete FILE_ID, /status. Owner: /broadcast MESSAGE.");
+    await sendMessage(env, chat.id, "Commands: /start, /help, /stats, /delete FILE_ID, /status. Owner: /admin_token, /broadcast MESSAGE.");
+    return;
+  }
+  if (command === "/admin_token") {
+    if (!isOwner) {
+      await sendMessage(env, chat.id, "This command is restricted to the owner.");
+      return;
+    }
+    const token = await deriveAdminToken(env.BOT_TOKEN, env.OWNER_ID);
+    await sendMessage(env, chat.id, `Web admin token (keep private):\n${token}`);
     return;
   }
   if (command === "/status") {
@@ -391,6 +688,8 @@ async function handleMediaRoute(request: Request, env: Env, pathname: string): P
 export default {
   async fetch(request: Request, env: Env, context: ExecutionContext): Promise<Response> {
     const url = new URL(request.url);
+    const adminResponse = await handleAdminApi(request, env, context, url.pathname);
+    if (adminResponse) return adminResponse;
     if (request.method === "GET" && url.pathname === "/") {
       let webhookReady = false;
       try {
@@ -422,7 +721,7 @@ export default {
     <h1>HR Stream</h1>
     <p class="status"><span id="dot" class="dot"></span><span id="status">Checking Worker and database…</span></p>
     <p id="telegram-status">${webhookReady ? "Telegram webhook is registered." : "Telegram webhook could not be verified. Check the BOT_TOKEN and BASE_URL Worker settings."}</p>
-    <p>The full storage and course admin dashboard runs in the Python deployment. This Cloudflare Worker provides the Bot API adapter only.</p>
+    <p>This Worker provides a basic storage dashboard. Course, role, and full CMS administration remain in the Python deployment.</p>
     <p><a href="/health">Health endpoint</a></p>
   </main>
   <script>
@@ -445,9 +744,14 @@ export default {
       });
     }
     if (request.method === "GET" && url.pathname === "/admin") {
-      return new Response(`<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>HR Stream Admin</title><style>body{margin:0;min-height:100vh;display:grid;place-items:center;background:#f3f6f4;color:#172521;font:16px system-ui,sans-serif}.panel{max-width:620px;margin:20px;padding:28px;background:#fff;border:1px solid #dce5df;border-radius:8px}h1{font-size:24px}p{line-height:1.55}a{color:#17684d}</style></head><body><main class="panel"><h1>Admin dashboard unavailable on Workers</h1><p>The Cloudflare Worker handles Telegram webhook updates and D1-backed file operations. The full storage and course dashboard is served by the Python FastAPI deployment at <code>/admin</code>.</p><p><a href="/">Worker status</a></p></main></body></html>`, {
-        status: 501,
-        headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store", "x-content-type-options": "nosniff" },
+      return new Response(ADMIN_PAGE, {
+        headers: {
+          "content-type": "text/html; charset=utf-8",
+          "cache-control": "no-store",
+          "referrer-policy": "no-referrer",
+          "content-security-policy": "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+          "x-content-type-options": "nosniff",
+        },
       });
     }
     if (request.method === "GET" && url.pathname === "/health") {
