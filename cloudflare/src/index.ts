@@ -108,6 +108,21 @@ async function telegramCall(env: Env, method: string, payload: Record<string, un
   throw new Error("Telegram Bot API retry limit reached");
 }
 
+async function ensureTelegramWebhook(env: Env): Promise<boolean> {
+  if (!env.BOT_TOKEN || !env.BASE_URL) return false;
+  const webhookUrl = new URL("/telegram/webhook", `${env.BASE_URL.replace(/\/$/, "")}/`).href;
+  const current = await telegramCall(env, "getWebhookInfo");
+  if (current.url !== webhookUrl) {
+    await telegramCall(env, "setWebhook", {
+      url: webhookUrl,
+      secret_token: await deriveWebhookSecret(env.BOT_TOKEN),
+      allowed_updates: ["message"],
+    });
+  }
+  const verified = await telegramCall(env, "getWebhookInfo");
+  return verified.url === webhookUrl;
+}
+
 async function sendMessage(env: Env, chatId: number, text: string): Promise<void> {
   await telegramCall(env, "sendMessage", { chat_id: chatId, text: text.slice(0, 4000), disable_web_page_preview: true });
 }
@@ -377,6 +392,12 @@ export default {
   async fetch(request: Request, env: Env, context: ExecutionContext): Promise<Response> {
     const url = new URL(request.url);
     if (request.method === "GET" && url.pathname === "/") {
+      let webhookReady = false;
+      try {
+        webhookReady = await ensureTelegramWebhook(env);
+      } catch {
+        webhookReady = false;
+      }
       return new Response(`<!doctype html>
 <html lang="en">
 <head>
@@ -400,7 +421,8 @@ export default {
   <main>
     <h1>HR Stream</h1>
     <p class="status"><span id="dot" class="dot"></span><span id="status">Checking Worker and database…</span></p>
-    <p>This service receives bot updates through Telegram's webhook. Cloudflare Builds can register the webhook after deployment; check the build command if the bot does not reply.</p>
+    <p id="telegram-status">${webhookReady ? "Telegram webhook is registered." : "Telegram webhook could not be verified. Check the BOT_TOKEN and BASE_URL Worker settings."}</p>
+    <p>The full storage and course admin dashboard runs in the Python deployment. This Cloudflare Worker provides the Bot API adapter only.</p>
     <p><a href="/health">Health endpoint</a></p>
   </main>
   <script>
@@ -410,7 +432,7 @@ export default {
       document.getElementById('status').textContent = !response.ok
         ? 'Worker is deployed, but the database check failed'
         : result.bot_configured
-          ? 'Worker, database, and bot configuration are available'
+          ? 'Worker and database are available'
           : 'Worker and database are available, but required bot secrets are missing';
       document.getElementById('dot').classList.toggle('ok', response.ok);
     }).catch(() => {
@@ -419,6 +441,12 @@ export default {
   </script>
 </body>
 </html>`, {
+        headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store", "x-content-type-options": "nosniff" },
+      });
+    }
+    if (request.method === "GET" && url.pathname === "/admin") {
+      return new Response(`<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>HR Stream Admin</title><style>body{margin:0;min-height:100vh;display:grid;place-items:center;background:#f3f6f4;color:#172521;font:16px system-ui,sans-serif}.panel{max-width:620px;margin:20px;padding:28px;background:#fff;border:1px solid #dce5df;border-radius:8px}h1{font-size:24px}p{line-height:1.55}a{color:#17684d}</style></head><body><main class="panel"><h1>Admin dashboard unavailable on Workers</h1><p>The Cloudflare Worker handles Telegram webhook updates and D1-backed file operations. The full storage and course dashboard is served by the Python FastAPI deployment at <code>/admin</code>.</p><p><a href="/">Worker status</a></p></main></body></html>`, {
+        status: 501,
         headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store", "x-content-type-options": "nosniff" },
       });
     }
