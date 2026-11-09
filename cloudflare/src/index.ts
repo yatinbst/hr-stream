@@ -396,7 +396,13 @@ export default {
   </main>
   <script>
     fetch('/health').then((response) => {
-      document.getElementById('status').textContent = response.ok ? 'Worker and database are available' : 'Worker is deployed, but the database check failed';
+      return response.json().then((result) => ({ response, result }));
+    }).then(({ response, result }) => {
+      document.getElementById('status').textContent = !response.ok
+        ? 'Worker is deployed, but the database check failed'
+        : result.bot_configured
+          ? 'Worker, database, and bot configuration are available; webhook registration is separate'
+          : 'Worker and database are available, but required bot secrets are missing';
       document.getElementById('dot').classList.toggle('ok', response.ok);
     }).catch(() => {
       document.getElementById('status').textContent = 'Health check unavailable';
@@ -410,7 +416,11 @@ export default {
     if (request.method === "GET" && url.pathname === "/health") {
       try {
         await env.DB.prepare("SELECT 1 AS ok").first();
-        return jsonResponse({ status: "ok", database: "ok" });
+        const botConfigured = Boolean(
+          env.BOT_TOKEN && env.WEBHOOK_SECRET && env.OWNER_ID &&
+          env.STORAGE_CHANNEL_ID && env.LINK_SECRET && env.BASE_URL,
+        );
+        return jsonResponse({ status: "ok", database: "ok", bot_configured: botConfigured });
       } catch {
         return jsonResponse({ status: "unavailable", database: "unavailable" }, 503);
       }
