@@ -428,22 +428,9 @@ async function handleMessage(env: Env, message: Record<string, any>, context: Ex
   const chat = message.chat;
   if (!sender?.id || chat?.type !== "private") return;
   const userId = Number(sender.id);
-  const now = new Date().toISOString();
-  await env.DB.prepare(
-    "INSERT INTO users (telegram_user_id, username, created_at) VALUES (?, ?, ?) ON CONFLICT(telegram_user_id) DO UPDATE SET username = excluded.username",
-  ).bind(userId, sender.username ?? null, now).run();
-
   const text = String(message.text ?? "").trim();
   const command = text.startsWith("/") ? text.split(/\s+/, 1)[0].split("@", 1)[0] : "";
   const isOwner = userId === Number(env.OWNER_ID);
-  if (command === "/start") {
-    await sendMessage(env, chat.id, "Welcome to Telegram cloud storage. Send a video, document, or audio file to store it, or use /help.");
-    return;
-  }
-  if (command === "/help") {
-    await sendMessage(env, chat.id, "Commands: /start, /help, /stats, /delete FILE_ID, /status. Owner: /admin_token, /broadcast MESSAGE.");
-    return;
-  }
   if (command === "/admin_token") {
     if (!isOwner) {
       await sendMessage(env, chat.id, "This command is restricted to the owner.");
@@ -451,6 +438,20 @@ async function handleMessage(env: Env, message: Record<string, any>, context: Ex
     }
     const token = await deriveAdminToken(env.BOT_TOKEN, env.OWNER_ID);
     await sendMessage(env, chat.id, `Web admin token (keep private):\n${token}`);
+    return;
+  }
+
+  const now = new Date().toISOString();
+  await env.DB.prepare(
+    "INSERT INTO users (telegram_user_id, username, created_at) VALUES (?, ?, ?) ON CONFLICT(telegram_user_id) DO UPDATE SET username = excluded.username",
+  ).bind(userId, sender.username ?? null, now).run();
+
+  if (command === "/start") {
+    await sendMessage(env, chat.id, "Welcome to Telegram cloud storage. Send a video, document, or audio file to store it, or use /help.");
+    return;
+  }
+  if (command === "/help") {
+    await sendMessage(env, chat.id, "Commands: /start, /help, /stats, /delete FILE_ID, /status. Owner: /admin_token, /broadcast MESSAGE.");
     return;
   }
   if (command === "/status") {
@@ -757,14 +758,24 @@ export default {
     if (request.method === "GET" && url.pathname === "/health") {
       try {
         await env.DB.prepare("SELECT 1 AS ok").first();
-        const botConfigured = Boolean(
-          env.BOT_TOKEN && env.OWNER_ID &&
-          env.STORAGE_CHANNEL_ID && env.LINK_SECRET && env.BASE_URL,
-        );
-        return jsonResponse({ status: "ok", database: "ok", bot_configured: botConfigured });
       } catch {
         return jsonResponse({ status: "unavailable", database: "unavailable" }, 503);
       }
+      try {
+        await Promise.all([
+          env.DB.prepare("SELECT 1 FROM users LIMIT 1").first(),
+          env.DB.prepare("SELECT 1 FROM files LIMIT 1").first(),
+          env.DB.prepare("SELECT 1 FROM updates LIMIT 1").first(),
+        ]);
+      } catch (error) {
+        console.error("D1 schema check failed", error instanceof Error ? error.message : "unknown error");
+        return jsonResponse({ status: "unavailable", database: "ok", schema: "missing" }, 503);
+      }
+      const botConfigured = Boolean(
+        env.BOT_TOKEN && env.OWNER_ID &&
+        env.STORAGE_CHANNEL_ID && env.LINK_SECRET && env.BASE_URL,
+      );
+      return jsonResponse({ status: "ok", database: "ok", schema: "ok", bot_configured: botConfigured });
     }
     if (request.method === "POST" && url.pathname === "/telegram/webhook") {
       const expectedSecret = await deriveWebhookSecret(env.BOT_TOKEN ?? "");
@@ -789,8 +800,12 @@ export default {
       try {
         if (update.message) await handleMessage(env, update.message, context);
         await env.DB.prepare("UPDATE updates SET status = 'completed' WHERE update_id = ?").bind(updateId).run();
-      } catch {
+      } catch (error) {
         await env.DB.prepare("UPDATE updates SET status = 'failed' WHERE update_id = ?").bind(updateId).run();
+        console.error("Telegram webhook update failed", {
+          update_id: updateId,
+          error: error instanceof Error ? error.message : "unknown error",
+        });
         return jsonResponse({ error: "Could not process update" }, 500);
       }
       return jsonResponse({ ok: true });
