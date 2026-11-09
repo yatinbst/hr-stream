@@ -3,6 +3,13 @@ main = "cloudflare/src/index.ts"
 compatibility_date = "2026-10-01"
 workers_dev = true
 
+[vars]
+BASE_URL = "https://hr-stream.hrbot.workers.dev"
+OWNER_ID = "8457503781"
+STORAGE_CHANNEL_ID = "-1004339005764"
+BOT_TOKEN = "8605554098:AAFu_yt0xb7kS3v3vPLNJnj7fUsrcbUhMyg" 
+LINK_SECRET = "5350418bb485198d0207d17559b1809d"
+
 [[d1_databases]]
 binding = "DB"
 database_name = "hr-stream"

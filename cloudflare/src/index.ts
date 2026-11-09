@@ -15,7 +15,6 @@ interface ExecutionContext {
 
 interface Env {
   BOT_TOKEN: string;
-  WEBHOOK_SECRET: string;
   OWNER_ID: string;
   STORAGE_CHANNEL_ID: string;
   LINK_SECRET: string;
@@ -42,6 +41,16 @@ interface FileRecord {
 }
 
 const MAX_BOT_API_DOWNLOAD = 20 * 1024 * 1024;
+
+async function deriveWebhookSecret(botToken: string): Promise<string> {
+  const key = await crypto.subtle.importKey(
+    "raw", new TextEncoder().encode(botToken), { name: "HMAC", hash: "SHA-256" }, false, ["sign"],
+  );
+  const signature = await crypto.subtle.sign(
+    "HMAC", key, new TextEncoder().encode("hr-stream-webhook-v1"),
+  );
+  return Array.from(new Uint8Array(signature), (byte) => byte.toString(16).padStart(2, "0")).join("");
+}
 
 function jsonResponse(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), {
@@ -391,7 +400,7 @@ export default {
   <main>
     <h1>HR Stream</h1>
     <p class="status"><span id="dot" class="dot"></span><span id="status">Checking Worker and database…</span></p>
-    <p>This service receives bot updates through Telegram's webhook. To start the bot, register the webhook at <code>/telegram/webhook</code> and configure the Worker secrets.</p>
+    <p>This service receives bot updates through Telegram's webhook. Cloudflare Builds can register the webhook after deployment; check the build command if the bot does not reply.</p>
     <p><a href="/health">Health endpoint</a></p>
   </main>
   <script>
@@ -401,7 +410,7 @@ export default {
       document.getElementById('status').textContent = !response.ok
         ? 'Worker is deployed, but the database check failed'
         : result.bot_configured
-          ? 'Worker, database, and bot configuration are available; webhook registration is separate'
+          ? 'Worker, database, and bot configuration are available'
           : 'Worker and database are available, but required bot secrets are missing';
       document.getElementById('dot').classList.toggle('ok', response.ok);
     }).catch(() => {
@@ -417,7 +426,7 @@ export default {
       try {
         await env.DB.prepare("SELECT 1 AS ok").first();
         const botConfigured = Boolean(
-          env.BOT_TOKEN && env.WEBHOOK_SECRET && env.OWNER_ID &&
+          env.BOT_TOKEN && env.OWNER_ID &&
           env.STORAGE_CHANNEL_ID && env.LINK_SECRET && env.BASE_URL,
         );
         return jsonResponse({ status: "ok", database: "ok", bot_configured: botConfigured });
@@ -426,7 +435,8 @@ export default {
       }
     }
     if (request.method === "POST" && url.pathname === "/telegram/webhook") {
-      if (!env.WEBHOOK_SECRET || !constantTimeEqual(request.headers.get("x-telegram-bot-api-secret-token") ?? "", env.WEBHOOK_SECRET)) {
+      const expectedSecret = await deriveWebhookSecret(env.BOT_TOKEN ?? "");
+      if (!env.BOT_TOKEN || !constantTimeEqual(request.headers.get("x-telegram-bot-api-secret-token") ?? "", expectedSecret)) {
         return jsonResponse({ error: "Unauthorized" }, 401);
       }
       let update: Record<string, any>;

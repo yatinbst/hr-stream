@@ -49,7 +49,6 @@ class Settings:
     encryption_key: str = field(default="", repr=False)
     deployment_mode: str = "polling"
     webhook_url: str = field(default="", repr=False)
-    webhook_secret: str = field(default="", repr=False)
     port: int = 8000
     base_url: str = "http://localhost:8000"
 
@@ -69,7 +68,6 @@ class Settings:
             encryption_key=os.getenv("ENCRYPTION_KEY", "").strip(),
             deployment_mode=os.getenv("DEPLOYMENT_MODE", "polling").strip().lower(),
             webhook_url=os.getenv("WEBHOOK_URL", "").strip().rstrip("/"),
-            webhook_secret=os.getenv("WEBHOOK_SECRET", "").strip(),
             port=_integer_setting("PORT") or 8000,
             base_url=os.getenv("BASE_URL", "http://localhost:8000").strip().rstrip("/"),
         )
@@ -95,12 +93,10 @@ class Settings:
         if self.port < 1 or self.port > 65535:
             raise ConfigurationError("PORT must be between 1 and 65535")
         if self.deployment_mode == "webhook":
-            if not self.webhook_url or not self.webhook_secret:
-                raise ConfigurationError("WEBHOOK_URL and WEBHOOK_SECRET are required in webhook mode")
+            if not self.webhook_url:
+                raise ConfigurationError("WEBHOOK_URL is required in webhook mode")
             if not self.webhook_url.startswith("https://"):
                 raise ConfigurationError("WEBHOOK_URL must use HTTPS")
-            if not re.fullmatch(r"[A-Za-z0-9_-]{1,256}", self.webhook_secret):
-                raise ConfigurationError("WEBHOOK_SECRET must be 1-256 letters, numbers, underscores, or hyphens")
         if self.api_id < 1:
             raise ConfigurationError("API_ID must be a positive integer")
         if not (self.admin_ids or self.admin_id):

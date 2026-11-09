@@ -8,7 +8,7 @@ from fastapi import APIRouter, HTTPException, Request
 from pymongo.errors import DuplicateKeyError
 
 from app.config import get_settings
-from app.security import create_owner_permanent_url, derive_playback_secret
+from app.security import create_owner_permanent_url, derive_playback_secret, derive_webhook_secret
 
 router = APIRouter()
 logger = logging.getLogger("hr_stream.webhook")
@@ -181,7 +181,7 @@ async def _handle_message(request: Request, message: dict) -> None:
 @router.post("/telegram/webhook", include_in_schema=False)
 async def telegram_webhook(request: Request):
     provided = request.headers.get("x-telegram-bot-api-secret-token", "")
-    if not settings.webhook_secret or not hmac.compare_digest(provided, settings.webhook_secret):
+    if not hmac.compare_digest(provided, derive_webhook_secret(settings.bot_token)):
         raise HTTPException(status_code=401, detail="Invalid webhook secret")
     try:
         update = await request.json()

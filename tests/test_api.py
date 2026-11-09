@@ -9,7 +9,7 @@ from pymongo.errors import DuplicateKeyError
 
 from app import webhook
 from app.main import START_COMMAND_PATTERN, MetadataCache, SlidingLimiter, app, configure_bot_commands, settings, upload_confirmation, user_can_upload, validate_public_base_url
-from app.security import create_owner_permanent_url, create_owner_playback_url, derive_admin_token, derive_playback_secret, hash_api_key
+from app.security import create_owner_permanent_url, create_owner_playback_url, derive_admin_token, derive_playback_secret, derive_webhook_secret, hash_api_key
 
 
 class FakeCollection:
@@ -371,7 +371,9 @@ def test_python_webhook_authenticates_and_deduplicates_updates(monkeypatch):
         configured_app(make_key())
         app.state.database.webhook_updates = FakeWebhookUpdates()
         app.state.telegram_api = FakeTelegramAPI()
-        monkeypatch.setattr(webhook, "settings", replace(webhook.settings, webhook_secret="expected-secret"))
+        bot_token = "test-bot-token"
+        monkeypatch.setattr(webhook, "settings", replace(webhook.settings, bot_token=bot_token))
+        expected_secret = derive_webhook_secret(bot_token)
         update = {
             "update_id": 987,
             "message": {
@@ -386,10 +388,10 @@ def test_python_webhook_authenticates_and_deduplicates_updates(monkeypatch):
                 "X-Telegram-Bot-Api-Secret-Token": "wrong-secret",
             })
             accepted = await client.post("/telegram/webhook", json=update, headers={
-                "X-Telegram-Bot-Api-Secret-Token": "expected-secret",
+                "X-Telegram-Bot-Api-Secret-Token": expected_secret,
             })
             duplicate = await client.post("/telegram/webhook", json=update, headers={
-                "X-Telegram-Bot-Api-Secret-Token": "expected-secret",
+                "X-Telegram-Bot-Api-Secret-Token": expected_secret,
             })
         assert rejected.status_code == 401
         assert accepted.status_code == 200

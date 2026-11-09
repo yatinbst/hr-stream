@@ -37,6 +37,7 @@ from app.ranges import InvalidRange, parse_range_header
 from app.security import (
     derive_admin_token,
     derive_playback_secret,
+    derive_webhook_secret,
     create_owner_playback_url,
     create_owner_permanent_url,
     generate_api_key,
@@ -418,7 +419,7 @@ async def lifespan(app: FastAPI):
     else:
         telegram_api = TelegramBotAPI(settings.bot_token)
         try:
-            await telegram_api.set_webhook(settings.webhook_url, settings.webhook_secret)
+            await telegram_api.set_webhook(settings.webhook_url, derive_webhook_secret(settings.bot_token))
             await telegram_api.set_commands([
                 {"command": "start", "description": "Open your storage"},
                 {"command": "help", "description": "Show available commands"},

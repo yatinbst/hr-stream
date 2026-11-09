@@ -1,13 +1,9 @@
-.env
-.env.*
-!.env.example
 *.session
 *.session-journal
 *.log
 logs/
 tmp_uploads/
 uploads_tmp/
-__pycache__/
 .pytest_cache/
 .venv/
 venv/

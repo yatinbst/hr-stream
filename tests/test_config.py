@@ -67,7 +67,6 @@ def test_supports_database_url_owner_id_and_runtime_settings(monkeypatch):
     monkeypatch.setenv("DATABASE_URL", "mongodb://localhost:27017/new-name")
     monkeypatch.setenv("DEPLOYMENT_MODE", "webhook")
     monkeypatch.setenv("WEBHOOK_URL", "https://stream.example.com/telegram/webhook")
-    monkeypatch.setenv("WEBHOOK_SECRET", "webhook_secret-123")
     monkeypatch.setenv("BASE_URL", "https://stream.example.com/")
     monkeypatch.setenv("PORT", "9000")
 
@@ -91,11 +90,10 @@ def test_owner_id_takes_precedence_over_legacy_admin_id(monkeypatch):
     assert Settings.from_environment().admin_id == 222
 
 
-def test_webhook_mode_requires_https_url_and_secret(monkeypatch):
+def test_webhook_mode_requires_an_https_url(monkeypatch):
     set_valid_environment(monkeypatch)
     monkeypatch.setenv("DEPLOYMENT_MODE", "webhook")
     monkeypatch.setenv("WEBHOOK_URL", "http://stream.example.com/telegram/webhook")
-    monkeypatch.setenv("WEBHOOK_SECRET", "secret")
 
     with pytest.raises(ConfigurationError, match="WEBHOOK_URL must use HTTPS"):
         Settings.from_environment().validate_runtime()

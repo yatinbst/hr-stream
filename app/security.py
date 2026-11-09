@@ -15,6 +15,10 @@ def derive_playback_secret(api_hash: str, bot_token: str) -> str:
     return hmac.new(api_hash.encode("utf-8"), payload, hashlib.sha256).hexdigest()
 
 
+def derive_webhook_secret(bot_token: str) -> str:
+    return hmac.new(bot_token.encode("utf-8"), b"hr-stream-webhook-v1", hashlib.sha256).hexdigest()
+
+
 def generate_api_key() -> str:
     return "hrs_" + secrets.token_urlsafe(36)
 

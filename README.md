@@ -13,7 +13,7 @@ Application environment variables are listed in `.env.example`:
 - `DATABASE_URL`, `DB_NAME`: MongoDB connection URI and database name. `MONGO_URI` and `MONGO_DB_URL` remain accepted aliases. The Python application currently requires MongoDB.
 - `STORAGE_CHANNEL_ID`: integer channel ID; negative IDs are supported.
 - `DEPLOYMENT_MODE`: `polling` (default, full Telethon feature set) or `webhook` (FastAPI Bot API adapter).
-- `WEBHOOK_URL`, `WEBHOOK_SECRET`: required in webhook mode. The URL must be HTTPS and point to `/telegram/webhook`; the secret is checked on every update.
+- `WEBHOOK_URL`: required in webhook mode and must use HTTPS with the `/telegram/webhook` path. Telegram's header secret is derived internally from `BOT_TOKEN`.
 - `PORT`, `BASE_URL`: listening port and public HTTPS origin used to construct permanent playback links.
 - `TOPIC_ARCHIVE_PATH`: optional persistent location for the SQLite topic archive.
 
@@ -34,7 +34,7 @@ Copy `.env.example` to `.env` and fill in the required values. Generate `ENCRYPT
 4. Use `/status` to check the session, `/logout` to revoke and delete it, and `/cancel` to abort an in-progress login. Login expires after five minutes. `/resend` requests another OTP if the code expires.
 5. Send `/start`, then use `/upload` and the storage commands. The bot needs administrator access to the private storage channel.
 
-Polling is the default and retains the existing course, topic archive, interactive account login, and storage commands. In Python webhook mode, set `DEPLOYMENT_MODE=webhook`, `WEBHOOK_URL=https://your-host/telegram/webhook`, and a random 1-256 character `WEBHOOK_SECRET`; startup registers the webhook with Telegram. The endpoint accepts only Telegram requests carrying the matching secret header and deduplicates update IDs. Webhook mode supports private file uploads, `/start`, `/help`, `/stats`, `/delete`, `/status`, and owner-only `/broadcast`. The interactive `/login`, course navigation, and topic archive handlers remain polling-only. To provision the encrypted MTProto session, first run polling mode and complete `/login`; then switch to webhook mode. Without that session, uploads can be copied but Python streaming returns 503.
+Polling is the default and retains the existing course, topic archive, interactive account login, and storage commands. In Python webhook mode, set `DEPLOYMENT_MODE=webhook` and `WEBHOOK_URL=https://your-host/telegram/webhook`; startup registers the webhook with Telegram. The request header secret is derived internally from `BOT_TOKEN`, so no separate secret setting is needed. The endpoint validates that header and deduplicates update IDs. Webhook mode supports private file uploads, `/start`, `/help`, `/stats`, `/delete`, `/status`, and owner-only `/broadcast`. The interactive `/login`, course navigation, and topic archive handlers remain polling-only. To provision the encrypted MTProto session, first run polling mode and complete `/login`; then switch to webhook mode. Without that session, uploads can be copied but Python streaming returns 503.
 
 The bot needs permission to post in the private storage channel, and the user account needs permission to read and delete stored messages. Uploads reuse Telegram's existing media reference to copy the file from the incoming message into the storage channel server-side; the server does not download and upload a second copy. The application accepts media up to 2 GiB when Telegram permits it. Telegram's current account/API restrictions still apply; the service does not bypass them or promise unlimited storage, bandwidth, or concurrency.
 
@@ -86,25 +86,22 @@ Python deployments use FastAPI, Telethon/MTProto, and MongoDB. They support larg
 
 ### Python Webhook Setup
 
-Set `DEPLOYMENT_MODE=webhook`, `WEBHOOK_URL=https://your-domain/telegram/webhook`, `WEBHOOK_SECRET` to a random 1-256 character value, and `BASE_URL=https://your-domain`. The FastAPI startup registers the URL with Telegram; the webhook endpoint checks Telegram's `X-Telegram-Bot-Api-Secret-Token` header. Keep the bot in exactly one active update mode. Switching back to polling clears the registered Bot API webhook. Provision the encrypted user session in polling mode first if Python streaming is required.
+Set `DEPLOYMENT_MODE=webhook`, `WEBHOOK_URL=https://your-domain/telegram/webhook`, and `BASE_URL=https://your-domain`. The FastAPI startup registers the URL with Telegram using a header secret derived from `BOT_TOKEN`; no separate webhook-secret setting is required. Keep the bot in exactly one active update mode. Switching back to polling clears the registered Bot API webhook. Provision the encrypted user session in polling mode first if Python streaming is required.
 
 ### Cloudflare Workers
 
-Cloudflare uses the separate TypeScript adapter in `cloudflare/src/index.ts`, `wrangler.toml`, and D1 migrations. It does not import or attempt to run Python, Telethon, or Pyrogram. Create D1, put the returned database ID in `wrangler.toml`, then apply the schema and deploy:
+Cloudflare uses the separate TypeScript adapter in `cloudflare/src/index.ts`, `wrangler.toml`, and D1 migrations. It does not import or attempt to run Python, Telethon, or Pyrogram. Create D1 once, put its returned ID in `wrangler.toml`, and apply the schema:
 
 ```sh
 npx wrangler d1 create hr-stream
 npx wrangler d1 migrations apply hr-stream --remote
 npx wrangler secret put BOT_TOKEN
-npx wrangler secret put OWNER_ID
-npx wrangler secret put STORAGE_CHANNEL_ID
-npx wrangler secret put WEBHOOK_SECRET
 npx wrangler secret put LINK_SECRET
-npx wrangler secret put BASE_URL
-npx wrangler deploy
 ```
 
-Set `BASE_URL` to the deployed Worker origin. Set `BOT_TOKEN`, `WEBHOOK_URL=https://your-worker-host/telegram/webhook`, and `WEBHOOK_SECRET` in the local environment used to register the webhook, then run `node cloudflare/set-webhook.mjs`. The script reports only success/failure and does not print the token. The Worker uses D1, accepts uploads only from `OWNER_ID`, and uses Telegram Bot API rather than MTProto. Telegram's hosted Bot API `getFile` download limit is 20 MiB: larger files can be copied into storage but return an explicit unsupported response when streamed. Worker range responses for supported files are bounded to 20 MiB; use Python/MTProto for large-file streaming, multi-user upload permissions, course/topic features, and deletion of older channel messages.
+In `[vars]` in `wrangler.toml`, set `OWNER_ID` and `STORAGE_CHANNEL_ID`; `BASE_URL` is prefilled as `https://hr-stream.hrbot.workers.dev`. Keep `BOT_TOKEN` and `LINK_SECRET` as secrets, never plain Wrangler vars. For automatic registration on every deploy, configure Cloudflare Workers Builds with build command `node cloudflare/deploy.mjs` and add `BOT_TOKEN` as a Build secret. The wrapper defaults the registration URL to `https://hr-stream.hrbot.workers.dev/telegram/webhook`, derives Telegram's header secret from `BOT_TOKEN`, deploys first, then calls Telegram `setWebhook`. For a custom domain, set the Build variable `WEBHOOK_URL` to `https://your-domain/telegram/webhook`. The manual fallback is `node cloudflare/set-webhook.mjs`; it uses the same default URL or accepts `WEBHOOK_URL` as an override.
+
+The Worker uses D1, accepts uploads only from `OWNER_ID`, and uses Telegram Bot API rather than MTProto. Telegram's hosted Bot API `getFile` download limit is 20 MiB: larger files can be copied into storage but return an explicit unsupported response when streamed. Worker range responses for supported files are bounded to 20 MiB; use Python/MTProto for large-file streaming, multi-user upload permissions, course/topic features, and deletion of older channel messages.
 
 ## Testing Checklist
 
