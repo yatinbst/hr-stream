@@ -7,6 +7,7 @@ interface D1PreparedStatement {
 
 interface D1Database {
   prepare(query: string): D1PreparedStatement;
+  batch(statements: D1PreparedStatement[]): Promise<unknown[]>;
 }
 
 interface ExecutionContext {
@@ -212,6 +213,47 @@ const ADMIN_PAGE = `<!doctype html>
 </html>`;
 
 const MAX_BOT_API_DOWNLOAD = 20 * 1024 * 1024;
+let schemaInitialization: Promise<void> | null = null;
+
+async function ensureD1Schema(env: Env): Promise<void> {
+  if (!schemaInitialization) {
+    schemaInitialization = env.DB.batch([
+      env.DB.prepare(`CREATE TABLE IF NOT EXISTS users (
+        telegram_user_id INTEGER PRIMARY KEY,
+        username TEXT,
+        created_at TEXT NOT NULL
+      )`),
+      env.DB.prepare(`CREATE TABLE IF NOT EXISTS files (
+        file_id TEXT PRIMARY KEY,
+        owner_id INTEGER NOT NULL,
+        chat_id INTEGER NOT NULL,
+        message_id INTEGER NOT NULL,
+        telegram_file_id TEXT NOT NULL,
+        file_unique_id TEXT NOT NULL,
+        source_chat_id INTEGER NOT NULL,
+        source_message_id INTEGER NOT NULL,
+        source_file_unique_id TEXT NOT NULL,
+        file_size INTEGER NOT NULL,
+        mime_type TEXT NOT NULL,
+        filename TEXT NOT NULL,
+        caption TEXT,
+        metadata TEXT NOT NULL,
+        uploaded_at TEXT NOT NULL,
+        UNIQUE(owner_id, source_file_unique_id)
+      )`),
+      env.DB.prepare("CREATE INDEX IF NOT EXISTS files_by_owner ON files(owner_id, uploaded_at DESC)"),
+      env.DB.prepare(`CREATE TABLE IF NOT EXISTS updates (
+        update_id INTEGER PRIMARY KEY,
+        status TEXT NOT NULL,
+        created_at TEXT NOT NULL
+      )`),
+    ]).then(() => undefined).catch((error) => {
+      schemaInitialization = null;
+      throw error;
+    });
+  }
+  await schemaInitialization;
+}
 
 async function deriveWebhookSecret(botToken: string): Promise<string> {
   const key = await crypto.subtle.importKey(
@@ -689,6 +731,12 @@ async function handleMediaRoute(request: Request, env: Env, pathname: string): P
 export default {
   async fetch(request: Request, env: Env, context: ExecutionContext): Promise<Response> {
     const url = new URL(request.url);
+    try {
+      await ensureD1Schema(env);
+    } catch (error) {
+      console.error("D1 schema initialization failed", error instanceof Error ? error.message : "unknown error");
+      return jsonResponse({ status: "unavailable", error: "Could not initialize D1 schema" }, 503);
+    }
     const adminResponse = await handleAdminApi(request, env, context, url.pathname);
     if (adminResponse) return adminResponse;
     if (request.method === "GET" && url.pathname === "/") {
