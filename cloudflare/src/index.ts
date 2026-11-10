@@ -835,6 +835,19 @@ export default {
       );
       return jsonResponse({ status: "ok", database: "ok", schema: "ok", bot_configured: botConfigured });
     }
+    const videoMatch = /^\/api\/video\/([a-f\d]{32})$/i.exec(url.pathname);
+    if (request.method === "GET" && videoMatch) {
+      const loaded = await loadAuthorizedFile(request, env, videoMatch[1]);
+      if (loaded instanceof Response) return loaded;
+      return jsonResponse({
+        id: loaded.file_id,
+        filename: loaded.filename,
+        mime_type: loaded.mime_type,
+        file_size: loaded.file_size,
+        uploaded_at: loaded.uploaded_at,
+        streaming_supported: loaded.file_size <= MAX_BOT_API_DOWNLOAD,
+      });
+    }
     if (request.method === "POST" && url.pathname === "/telegram/webhook") {
       const expectedSecret = await deriveWebhookSecret(env.BOT_TOKEN ?? "");
       if (!env.BOT_TOKEN || !constantTimeEqual(request.headers.get("x-telegram-bot-api-secret-token") ?? "", expectedSecret)) {
