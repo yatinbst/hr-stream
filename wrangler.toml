@@ -8,34 +8,20 @@ workers_dev = true
 BASE_URL = "https://hr-stream.hrbot.workers.dev"
 OWNER_ID = "8457503781"
 STORAGE_CHANNEL_ID = "-1004339005764"
-API_ID = "9605646"
-API_HASH = "822d45aa548a53682a458efa1933e4c9"
 DEPLOYMENT_MODE = "polling"
 CONTAINER_CONFIG_VERSION = "1"
-BOT_TOKEN = "8605554098:AAFu_yt0xb7kS3v3vPLNJnj7fUsrcbUhMyg" 
 LINK_SECRET = "5350418bb485198d0207d17559b1809d"
+BOT_TOKEN = "8605554098:AAFu_yt0xb7kS3v3vPLNJnj7fUsrcbUhMyg"
+API_ID = "9605646"
+API_HASH = "822d45aa548a53682a458efa1933e4c9"
 GRAMJS_SESSION = "1BVtsOH8Buw-7_1jwxfjSLPD4s7YThrGMLBkoVS8C-kCAGq-6UkkyxEzLQf7Z9V_XFvA2OxewQhpuATj7W_7gwoO6wmEuub5lQOfGu6500GxLEd9eaWbzeJNTQWPVSOY6U66JFUzm9Mqo1u3WvsAMW-TkJmB3ECfuipCmgazFOAwHiTyCf36K3unrRTtVCfrtCx3sus3sa04MTAlrcKl19nFsK0OhDf-J3FYIJn6BJGLxwrKqsBQRLyBVn3VN5ihrqFHYRTs4J6G_7IheGTNQf1LyDDo6l8iNfgj_mXCT3iyFDClj4uHZ8-3hmZvKOJlwHFjLxitvEdXg-8cCad5WAa8F9Q8v_IY="
+
 
 [[d1_databases]]
 binding = "DB"
 database_name = "hr-stream"
 database_id = "995a2296-15c7-4ab9-af84-ddc4fcd0637f"
 migrations_dir = "cloudflare/migrations"
-
-[[containers]]
-class_name = "PythonContainer"
-scheduling_policy = "durable_object"
-
-[containers.images.base]
-dockerfile = "./Dockerfile"
-
-[[durable_objects.bindings]]
-name = "PYTHON_CONTAINER"
-class_name = "PythonContainer"
-
-[exports.PythonContainer]
-type = "durable-object"
-storage = "sqlite"
 
 [triggers]
 crons = ["*/5 * * * *"]
