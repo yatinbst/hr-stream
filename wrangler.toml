@@ -1,12 +1,14 @@
 name = "hr-stream"
 main = "cloudflare/src/index.ts"
-compatibility_date = "2026-10-01"
+compatibility_date = "2026-11-10"
 workers_dev = true
 
 [vars]
 BASE_URL = "https://hr-stream.hrbot.workers.dev"
 OWNER_ID = "8457503781"
 STORAGE_CHANNEL_ID = "-1004339005764"
+DEPLOYMENT_MODE = "polling"
+CONTAINER_CONFIG_VERSION = "1"
 BOT_TOKEN = "8605554098:AAFu_yt0xb7kS3v3vPLNJnj7fUsrcbUhMyg" 
 LINK_SECRET = "5350418bb485198d0207d17559b1809d"
 
@@ -15,3 +17,21 @@ binding = "DB"
 database_name = "hr-stream"
 database_id = "995a2296-15c7-4ab9-af84-ddc4fcd0637f"
 migrations_dir = "cloudflare/migrations"
+
+[[containers]]
+class_name = "PythonContainer"
+scheduling_policy = "durable_object"
+
+[containers.images.base]
+dockerfile = "./Dockerfile"
+
+[[durable_objects.bindings]]
+name = "PYTHON_CONTAINER"
+class_name = "PythonContainer"
+
+[exports.PythonContainer]
+type = "durable-object"
+storage = "sqlite"
+
+[triggers]
+crons = ["*/5 * * * *"]

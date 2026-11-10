@@ -88,22 +88,27 @@ Python deployments use FastAPI, Telethon/MTProto, and MongoDB. They support larg
 
 Set `DEPLOYMENT_MODE=webhook`, `WEBHOOK_URL=https://your-domain/telegram/webhook`, and `BASE_URL=https://your-domain`. The FastAPI startup registers the URL with Telegram using a header secret derived from `BOT_TOKEN`; no separate webhook-secret setting is required. Keep the bot in exactly one active update mode. Switching back to polling clears the registered Bot API webhook. Provision the encrypted user session in polling mode first if Python streaming is required.
 
-### Cloudflare Workers
+### Cloudflare Containers
 
-Cloudflare uses the separate TypeScript adapter in `cloudflare/src/index.ts`, `wrangler.toml`, and D1 migrations. It does not import or attempt to run Python, Telethon, or Pyrogram. Create D1 once, put its returned ID in `wrangler.toml`, and apply the schema:
+The Cloudflare Worker now proxies the web app, Telegram bot traffic, and playback requests to the existing Python/Telethon app running in a Cloudflare Container. The Worker streams responses from the container; the container reads Telegram media with the saved MTProto user session. This keeps application compute on Cloudflare, but **uses MongoDB Atlas** for the app database and encrypted MTProto session. The D1 binding remains for the legacy Worker adapter and is not used by the container-backed app.
+
+Containers require a Cloudflare Workers Paid plan and an available Docker-compatible engine for builds. Configure `OWNER_ID`, `STORAGE_CHANNEL_ID`, `BASE_URL`, `DEPLOYMENT_MODE=polling`, and `CONTAINER_CONFIG_VERSION` in `[vars]` in `wrangler.toml`. Set these as Worker secrets (not plain variables):
 
 ```sh
-npx wrangler d1 create hr-stream
-npx wrangler d1 migrations apply hr-stream --remote
+npx wrangler secret put API_ID
+npx wrangler secret put API_HASH
 npx wrangler secret put BOT_TOKEN
-npx wrangler secret put LINK_SECRET
+npx wrangler secret put DATABASE_URL
+npx wrangler secret put ENCRYPTION_KEY
 ```
 
-In `[vars]` in `wrangler.toml`, set `OWNER_ID`, `STORAGE_CHANNEL_ID`, and `BASE_URL` to your deployment values. Keep `BOT_TOKEN` and `LINK_SECRET` as Worker secrets, never plain Wrangler vars. The token and link-signing secret previously present in this file must be considered compromised: rotate the bot token with BotFather, generate a new random `LINK_SECRET`, update the Worker secrets, and register the webhook again before deployment. On the first Worker request, missing D1 tables are created idempotently; later schema changes should still use the migration files. For automatic setup on every deploy, configure Cloudflare Workers Builds with build command `node cloudflare/deploy.mjs` and add `BOT_TOKEN` as a Build secret. The wrapper applies pending D1 migrations, deploys the Worker, then registers Telegram's webhook using the default URL `https://hr-stream.hrbot.workers.dev/telegram/webhook`. For a custom domain, set the Build variable `WEBHOOK_URL` to `https://your-domain/telegram/webhook`. The manual fallback is `node cloudflare/set-webhook.mjs`; it uses the same default URL or accepts `WEBHOOK_URL` as an override. `/health` reports `schema: "missing"` if schema initialization fails.
+`DATABASE_URL` must be a TLS MongoDB Atlas connection URI, and `ENCRYPTION_KEY` must be a valid Fernet key. Give the Atlas database user only the privileges the app needs and configure Atlas network access for the Cloudflare Container's outbound connections. The tracked Wrangler config previously contained inline bot and link-signing credentials; treat them as compromised, rotate them, remove the inline values from `[vars]`, and use secrets instead before deploying. Increment `CONTAINER_CONFIG_VERSION` and redeploy after rotating secrets so the Durable Object restarts the container with the new environment.
 
-The Worker `/admin` page provides storage totals, searchable files, deletion, and broadcasts. In the bot's private chat, the configured owner sends `/admin_token` and enters the returned token on `/admin`. The token is stored in the browser session only. Full course management, role administration, and the original CMS dashboard remain available only in the Python deployment.
+The Python app polls Telegram in this setup; do not run `cloudflare/set-webhook.mjs` or configure a Bot API webhook for the same bot. The Worker Cron Trigger checks the container every five minutes so polling can continue across idle periods. This keeps a `standard-1` container active and incurs Cloudflare container compute charges. Configure Workers Builds to run `node cloudflare/deploy.mjs`, or deploy with `npx wrangler deploy`. Cloudflare builds the repository's root `Dockerfile` and routes requests through the Worker to the container.
 
-The Worker uses D1, accepts uploads only from `OWNER_ID`, and uses Telegram Bot API rather than MTProto. Telegram's hosted Bot API `getFile` download limit is 20 MiB: larger files can be copied into storage but return an explicit unsupported response when streamed. Worker range responses for supported files are bounded to 20 MiB. `GET /api/video/{file_id}?owner={owner_id}&sig={signature}` returns authorized file metadata and indicates whether Worker playback is supported. A browser Service Worker cannot create or hold the authenticated MTProto client session required to call `upload.getFile`, and putting a bot token in browser code would expose it. The requested direct-browser 2 GiB architecture is therefore not implemented; use the Python/Telethon deployment for large-file streaming, multi-user upload permissions, course/topic features, and deletion of older channel messages.
+After deploying and setting secrets, open the Worker URL once to start the container. In a private chat with the bot, send `/login` and follow the phone, OTP, and optional 2FA prompts. The app encrypts the saved MTProto session in MongoDB using `ENCRYPTION_KEY`; it is restored after container restarts. Then upload media and use the signed player links as usual. The existing Telethon stream handler serves byte ranges in bounded chunks and is configured for files up to 2 GiB, subject to Telegram account/API limits and the Cloudflare plan, container availability, and runtime limits. Video bytes are relayed through Cloudflare and consume network bandwidth; this is not direct browser-to-Telegram streaming and does not provide zero-bandwidth playback.
+
+`/health` checks the Python service and MongoDB. Full Python features, including MTProto login, course/topic handling, and large-file streaming, are served through the container-backed Worker.
 
 ## Testing Checklist
 
@@ -113,7 +118,7 @@ Run the automated suite with `pip install -r requirements.txt pytest` and `PYTHO
 - Webhook startup registration, valid/invalid secret headers, duplicate update delivery, file copy, original caption/filename/MIME/size/IDs, owner/admin command access, and recovery after a failed update.
 - `GET`, `HEAD`, open-ended and suffix ranges, valid `206`, invalid `416`, seek/pause/resume/fullscreen, MIME and content length, cancellation/disconnect, and a large file that is streamed without full in-memory buffering.
 - Permanent player and download links without exposing Telegram credentials; confirm owner bans and file deletion revoke access. Confirm temporary API links expire and revoked API keys stop working.
-- Cloudflare D1 migrations, secret configuration, webhook registration, owner-only command behavior, under-20-MiB playback/ranges, explicit failure for files over 20 MiB, and deletion behavior for channel messages older than Bot API's deletion window.
+- Cloudflare Container startup and health checks, secret forwarding, MongoDB session restoration, polling continuity, Telegram login, byte-range playback, disconnect handling, and a representative large-file seek test. Verify stream bytes pass through Cloudflare and monitor container/runtime limits and bandwidth charges.
 - Render/Koyeb environment configuration, HTTPS public URL, MongoDB connectivity, restart behavior, and persistent topic archive storage if enabled.
 
 ## Tests

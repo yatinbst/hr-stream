@@ -1,3 +1,7 @@
+import { PythonContainer, type PythonContainerEnv } from "./python-container";
+
+export { PythonContainer };
+
 interface D1PreparedStatement {
   bind(...values: unknown[]): D1PreparedStatement;
   first<T = Record<string, unknown>>(): Promise<T | null>;
@@ -14,7 +18,7 @@ interface ExecutionContext {
   waitUntil(promise: Promise<unknown>): void;
 }
 
-interface Env {
+interface Env extends PythonContainerEnv {
   BOT_TOKEN: string;
   OWNER_ID: string;
   STORAGE_CHANNEL_ID: string;
@@ -740,6 +744,10 @@ async function handleMediaRoute(request: Request, env: Env, pathname: string): P
 
 export default {
   async fetch(request: Request, env: Env, context: ExecutionContext): Promise<Response> {
+    if (env.PYTHON_CONTAINER) {
+      return env.PYTHON_CONTAINER.getByName("hr-stream-python").fetch(request);
+    }
+
     const url = new URL(request.url);
     try {
       await ensureD1Schema(env);
@@ -889,5 +897,13 @@ export default {
       }
     }
     return jsonResponse({ error: "Not found" }, 404);
+  },
+  async scheduled(_controller: unknown, env: Env): Promise<void> {
+    if (!env.PYTHON_CONTAINER) return;
+    const response = await env.PYTHON_CONTAINER.getByName("hr-stream-python").fetch(
+      new Request("https://container.internal/health"),
+    );
+    await response.body?.cancel();
+    if (!response.ok) throw new Error(`Python container health check failed with ${response.status}`);
   },
 };
