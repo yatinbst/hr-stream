@@ -1,4 +1,7 @@
 import { PythonContainer, type PythonContainerEnv } from "./python-container";
+import { TelegramClient } from "telegram";
+import { StringSession } from "telegram/sessions/index.js";
+
 
 export { PythonContainer };
 
@@ -19,6 +22,9 @@ interface ExecutionContext {
 }
 
 interface Env extends PythonContainerEnv {
+  API_ID?: string;
+  API_HASH?: string;
+  GRAMJS_SESSION?: string;
   BOT_TOKEN: string;
   OWNER_ID: string;
   STORAGE_CHANNEL_ID: string;
@@ -511,7 +517,7 @@ async function handleMessage(env: Env, message: Record<string, any>, context: Ex
     return;
   }
   if (command === "/status") {
-    await sendMessage(env, chat.id, "Service: online\nDeployment: Cloudflare Workers webhook\nStreaming: Telegram Bot API files up to 20 MiB.");
+    await sendMessage(env, chat.id, `Service: online\nDeployment: Cloudflare Workers webhook\nMTProto 2GB Streaming: ${env.GRAMJS_SESSION ? "Active (GramJS)" : "Limited to 20MB (add GRAMJS_SESSION)"}`);
     return;
   }
   if (command === "/stats") {
@@ -681,9 +687,129 @@ async function loadAuthorizedFile(request: Request, env: Env, fileId: string): P
   return record;
 }
 
-async function serveFile(request: Request, env: Env, record: FileRecord, download: boolean): Promise<Response> {
+
+let cachedGramClient: TelegramClient | null = null;
+let gramInitPromise: Promise<TelegramClient> | null = null;
+
+async function getGramJsClient(env: Env): Promise<TelegramClient> {
+  if (cachedGramClient && cachedGramClient.connected) {
+    return cachedGramClient;
+  }
+  if (!gramInitPromise) {
+    gramInitPromise = (async () => {
+      const sessionStr = (env.GRAMJS_SESSION ?? "").trim();
+      if (!sessionStr) throw new Error("GRAMJS_SESSION is not configured in Worker secrets");
+      const apiId = Number(env.API_ID);
+      const apiHash = (env.API_HASH ?? "").trim();
+      if (!apiId || !apiHash) throw new Error("API_ID and API_HASH are required for GramJS MTProto");
+
+      const session = new StringSession(sessionStr);
+      const client = new TelegramClient(session, apiId, apiHash, {
+        connectionRetries: 5,
+        useWSS: true,
+      });
+
+      await client.connect();
+      cachedGramClient = client;
+      return client;
+    })().catch((err) => {
+      gramInitPromise = null;
+      throw err;
+    });
+  }
+  return gramInitPromise;
+}
+
+async function serveFileGramJs(
+  request: Request,
+  env: Env,
+  record: FileRecord,
+  download: boolean,
+): Promise<Response> {
+  const client = await getGramJsClient(env);
+  const channelTarget = record.chat_id || env.STORAGE_CHANNEL_ID;
+  const channelEntity = await client.getEntity(channelTarget);
+  const messages = await client.getMessages(channelEntity, { ids: [record.message_id] });
+  const msg = messages[0];
+  if (!msg || !msg.media) {
+    return jsonResponse({ error: "Media not found in storage channel" }, 404);
+  }
+
+  const disposition = `${download ? "attachment" : "inline"}; filename*=UTF-8''${encodeURIComponent(record.filename)}`;
+  const headers = new Headers({
+    "content-type": record.mime_type || "video/mp4",
+    "content-disposition": disposition,
+    "accept-ranges": "bytes",
+    "cache-control": "private, no-store",
+    "x-content-type-options": "nosniff",
+  });
+
+  const range = request.headers.get("range");
+  const parsed = range ? parseRange(range, record.file_size) : null;
+  if (range && !parsed) {
+    return new Response(null, {
+      status: 416,
+      headers: { "content-range": `bytes */${record.file_size}`, "accept-ranges": "bytes" },
+    });
+  }
+
+  if (request.method === "HEAD") {
+    if (parsed) {
+      const [start, end] = parsed;
+      headers.set("content-length", String(end - start + 1));
+      headers.set("content-range", `bytes ${start}-${end}/${record.file_size}`);
+      return new Response(null, { status: 206, headers });
+    }
+    headers.set("content-length", String(record.file_size));
+    return new Response(null, { status: 200, headers });
+  }
+
+  if (parsed) {
+    const [start, end] = parsed;
+    const length = end - start + 1;
+    headers.set("content-length", String(length));
+    headers.set("content-range", `bytes ${start}-${end}/${record.file_size}`);
+
+    const chunkStream = client.iterDownload({
+      file: msg.media,
+      offset: BigInt(start),
+      limit: length,
+      chunkSize: 128 * 1024,
+    });
+
+    const readable = new ReadableStream({
+      async pull(controller) {
+        for await (const chunk of chunkStream) {
+          controller.enqueue(chunk);
+        }
+        controller.close();
+      },
+    });
+
+    return new Response(readable, { status: 206, headers });
+  }
+
+  headers.set("content-length", String(record.file_size));
+  const fullStream = client.iterDownload({
+    file: msg.media,
+    chunkSize: 256 * 1024,
+  });
+
+  const readable = new ReadableStream({
+    async pull(controller) {
+      for await (const chunk of fullStream) {
+        controller.enqueue(chunk);
+      }
+      controller.close();
+    },
+  });
+
+  return new Response(readable, { status: 200, headers });
+}
+
+async function serveFileBotApi(request: Request, env: Env, record: FileRecord, download: boolean): Promise<Response> {
   if (record.file_size > MAX_BOT_API_DOWNLOAD) {
-    return jsonResponse({ error: "Workers Bot API downloads are limited to 20 MiB; use Python MTProto mode for large files." }, 501);
+    return jsonResponse({ error: "Workers Bot API downloads are limited to 20 MiB; use GramJS MTProto session for files up to 2 GiB." }, 501);
   }
 
   const disposition = `${download ? "attachment" : "inline"}; filename*=UTF-8''${encodeURIComponent(record.filename)}`;
@@ -721,6 +847,32 @@ async function serveFile(request: Request, env: Env, record: FileRecord, downloa
   if (bytes.byteLength !== expectedLength) return jsonResponse({ error: "Telegram returned an incomplete file" }, 502);
   const body = bytes.slice(start, end + 1);
   return new Response(body, { status: 206, headers });
+}
+
+
+async function serveFile(request: Request, env: Env, record: FileRecord, download: boolean): Promise<Response> {
+  const canUseGramJs = Boolean(env.GRAMJS_SESSION && env.API_ID && env.API_HASH);
+
+  if (canUseGramJs) {
+    try {
+      return await serveFileGramJs(request, env, record, download);
+    } catch (error) {
+      console.error("GramJS MTProto streaming failed:", error);
+      if (record.file_size <= MAX_BOT_API_DOWNLOAD) {
+        return await serveFileBotApi(request, env, record, download);
+      }
+      const message = error instanceof Error ? error.message : "MTProto streaming failed";
+      return jsonResponse({ error: `Streaming failed: ${message}` }, 502);
+    }
+  }
+
+  if (record.file_size > MAX_BOT_API_DOWNLOAD) {
+    return jsonResponse({
+      error: "Files over 20 MiB require GRAMJS_SESSION to stream via MTProto on Cloudflare Workers. Run node generate_session.mjs and upload it via npx wrangler secret put GRAMJS_SESSION.",
+    }, 501);
+  }
+
+  return await serveFileBotApi(request, env, record, download);
 }
 
 async function handleMediaRoute(request: Request, env: Env, pathname: string): Promise<Response | null> {
