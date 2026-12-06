@@ -43,6 +43,12 @@ function cleanRule(body, partial = false) {
     if (body[f] !== undefined) out[f] = !!body[f]
     else if (!partial) out[f] = f === 'enabled' || f === 'showSender'
   }
+  for (const f of ['prefix', 'suffix']) {
+    if (body[f] !== undefined) {
+      const value = String(body[f]).trim().slice(0, 500)
+      out[f] = value
+    }
+  }
   const dest = out.destination
   if (dest && out.sources?.includes(dest)) err('destination cannot also be a source')
   return out

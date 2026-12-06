@@ -105,6 +105,8 @@
             <div class="field"><label>Name</label><input id="ruleName" required></div>
             <div class="field chat-picker"><label for="ruleSources">Source chats</label><input id="ruleSources" type="text" autocomplete="off" required placeholder="Search every group or contact"><div id="sourceChatResults" class="chat-results" role="listbox"></div></div>
             <div class="field chat-picker"><label for="ruleDestination">Destination chat</label><input id="ruleDestination" type="text" autocomplete="off" required placeholder="Search every group or contact"><div id="destinationChatResults" class="chat-results" role="listbox"></div></div>
+            <div class="field"><label for="rulePrefix">Custom message before</label><input id="rulePrefix" maxlength="500" placeholder="Optional prefix"></div>
+            <div class="field"><label for="ruleSuffix">Custom message after</label><input id="ruleSuffix" maxlength="500" placeholder="Optional suffix"></div>
             <div class="actions"><button type="submit">Add rule</button></div>
           </form>
           <table><thead><tr><th>Name</th><th>Enabled</th><th>Destination</th><th></th></tr></thead><tbody id="rules"></tbody></table>
@@ -285,7 +287,7 @@
     document.getElementById('removeAccount').addEventListener('click', async () => { const select=document.getElementById('accountSelect'); const name=select.options[select.selectedIndex]?.text.split(' · ')[0] || 'this account'; if(confirm('Remove '+name+' and clear its WhatsApp session?')) { try { await api('/accounts/'+encodeURIComponent(select.value),{method:'DELETE'}); refresh(); } catch(e){alert(e.message)} } });
     document.getElementById('accountSelect').addEventListener('change', async e => { try { await api('/accounts/'+encodeURIComponent(e.target.value)+'/switch',{method:'POST'}); refresh(); } catch(x){alert(x.message)} });
 
-    document.getElementById('ruleForm').addEventListener('submit', async e => { e.preventDefault(); try { await api('/rules',{method:'POST',body:JSON.stringify({name:document.getElementById('ruleName').value,sources:document.getElementById('ruleSources').value.split(',').map(s=>s.trim()),destination:document.getElementById('ruleDestination').value,enabled:true,showSender:true,textOnly:false})}); e.target.reset(); refresh(); } catch(x){alert(x.message)} });
+    document.getElementById('ruleForm').addEventListener('submit', async e => { e.preventDefault(); try { await api('/rules',{method:'POST',body:JSON.stringify({name:document.getElementById('ruleName').value,sources:document.getElementById('ruleSources').value.split(',').map(s=>s.trim()),destination:document.getElementById('ruleDestination').value,prefix:document.getElementById('rulePrefix').value,suffix:document.getElementById('ruleSuffix').value,enabled:true,showSender:true,textOnly:false})}); e.target.reset(); refresh(); } catch(x){alert(x.message)} });
     document.getElementById('rules').addEventListener('click', async e => { const id=e.target.dataset.toggle||e.target.dataset.delete; if(!id)return; try { if(e.target.dataset.delete) await api('/rules/'+id,{method:'DELETE'}); else await api('/rules/'+id,{method:'PATCH',body:JSON.stringify({enabled:e.target.dataset.enabled==='true'})}); refresh(); } catch(x){alert(x.message)} });
 
     if (key) unlock();

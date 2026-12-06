@@ -571,6 +571,8 @@ function handleMessage(m) {
     const sender = m.pushName || (key.participantAlt || key.participant || key.remoteJidAlt || key.remoteJid).split('@')[0]
     const header = isGroup ? `📩 ${sender} · ${chatName || 'Group'}` : `📩 ${sender}`
     const text = content.conversation || content.extendedTextMessage?.text
+    const prefix = String(rule.prefix || '').trim()
+    const suffix = String(rule.suffix || '').trim()
 
     const logBase = { type: 'forward', ruleId: rule.id, ruleName: rule.name, from: key.remoteJid, to: dest, sender, kind: ctype }
     const send = async (payload) => {
@@ -587,10 +589,14 @@ function handleMessage(m) {
 
     let ok
     if (text) {
-      ok = enqueue(() => job({ text: rule.showSender ? `${header}\n\n${text}` : text }))
+      const forwardedText = [rule.showSender ? header : null, prefix, text, suffix].filter(Boolean).join('\n\n')
+      ok = enqueue(() => job({ text: forwardedText }))
     } else {
-      if (rule.showSender) enqueue(() => job({ text: header }, 'header'))
+      const prefixText = [rule.showSender ? header : null, prefix].filter(Boolean).join('\n\n')
+      const suffixText = suffix
+      if (prefixText) enqueue(() => job({ text: prefixText }, 'prefix'))
       ok = enqueue(() => job({ forward: m }))
+      if (suffixText) enqueue(() => job({ text: suffixText }, 'suffix'))
     }
     if (!ok) addLog({ ...logBase, ok: false, error: 'queue full, dropped (rate limit protection)' })
   }
