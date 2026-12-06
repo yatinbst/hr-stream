@@ -6,7 +6,7 @@ import helmet from 'helmet'
 import cors from 'cors'
 import rateLimit from 'express-rate-limit'
 import { config } from './config.js'
-import { getRules, addRule, updateRule, deleteRule, getSeenChats, getLogs } from './store.js'
+import { getRules, addRule, updateRule, deleteRule, getLogs } from './store.js'
 import { limiterStats } from './limiter.js'
 import { getStatus, getQr, listChats, logout, requestPairingCode, toJid } from './whatsapp.js'
 
@@ -73,9 +73,10 @@ export function createServer() {
 
   api.get('/chats', async (_q, res, next) => {
     try {
-      const groups = await listChats()
-      const seen = getSeenChats().filter(c => !c.isGroup)
-      res.json({ groups, contacts: seen.sort((a, b) => b.lastSeen - a.lastSeen) })
+      const chats = await listChats()
+      const groups = chats.filter(chat => chat.isGroup)
+      const contacts = chats.filter(chat => !chat.isGroup)
+      res.json({ groups, contacts })
     } catch (e) { next(e) }
   })
 

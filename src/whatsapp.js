@@ -4,10 +4,11 @@ import pino from 'pino'
 import QRCode from 'qrcode'
 import makeWASocket, {
   Browsers, DisconnectReason, fetchLatestBaileysVersion, useMultiFileAuthState,
+  useSqliteAuthState, migrateAuthState,
   getContentType, normalizeMessageContent, jidNormalizedUser, isJidGroup, isJidStatusBroadcast
 } from 'baileys'
 import { config } from './config.js'
-import { getRules, rememberChat, addLog } from './store.js'
+import { getRules, getSeenChats, rememberChat, addLog } from './store.js'
 import { enqueue } from './limiter.js'
 
 const logger = pino({ level: config.logLevel })
@@ -18,6 +19,8 @@ let status = 'starting'            // starting | qr | open | reconnecting | logg
 let qrDataUrl = null
 let retry = 0
 let groupNames = {}
+let chatNames = {}
+let contactNames = {}
 const seenIds = new Set()          // de-dupe message ids
 const SKIP_TYPES = new Set([
   'protocolMessage', 'reactionMessage', 'senderKeyDistributionMessage',
@@ -44,7 +47,19 @@ export function toJid(input) {
 
 export async function start() {
   fs.mkdirSync(AUTH_DIR(), { recursive: true })
-  const { state, saveCreds } = await useMultiFileAuthState(AUTH_DIR())
+  fs.mkdirSync(path.dirname(config.authDbPath), { recursive: true })
+  const sqliteAuth = await useSqliteAuthState({ dbPath: config.authDbPath })
+
+  if (fs.existsSync(path.join(AUTH_DIR(), 'creds.json'))) {
+    const legacyAuth = await useMultiFileAuthState(AUTH_DIR())
+    try {
+      await migrateAuthState({ from: legacyAuth.state, to: sqliteAuth.state, logger })
+    } finally {
+      legacyAuth.close?.()
+    }
+  }
+
+  const { state, saveCreds } = sqliteAuth
   let version
   try { ({ version } = await fetchLatestBaileysVersion()) } catch { /* use built-in */ }
 
@@ -90,6 +105,27 @@ export async function start() {
     for (const g of updates) if (g.id && g.subject) groupNames[g.id] = g.subject
   })
 
+  sock.ev.on('chats.upsert', chats => {
+    for (const chat of chats) {
+      if (chat.id && chat.name) chatNames[chat.id] = chat.name
+    }
+  })
+  sock.ev.on('chats.update', chats => {
+    for (const chat of chats) {
+      if (chat.id && chat.name) chatNames[chat.id] = chat.name
+    }
+  })
+  sock.ev.on('contacts.upsert', contacts => {
+    for (const contact of contacts) {
+      if (contact.id) contactNames[contact.id] = contact.notify || contact.name || contactNames[contact.id] || contact.id
+    }
+  })
+  sock.ev.on('contacts.update', contacts => {
+    for (const contact of contacts) {
+      if (contact.id) contactNames[contact.id] = contact.notify || contact.name || contactNames[contact.id] || contact.id
+    }
+  })
+
   sock.ev.on('messages.upsert', ({ messages, type }) => {
     if (type !== 'notify') return // ignore history/appends so nothing old floods out
     for (const m of messages) {
@@ -107,7 +143,24 @@ async function refreshGroups() {
 
 export async function listChats() {
   if (status === 'open') await refreshGroups()
-  return Object.entries(groupNames).map(([jid, name]) => ({ jid, name, isGroup: true }))
+  const groups = Object.entries(groupNames).map(([jid, name]) => ({ jid, name, isGroup: true }))
+  const seenContacts = getSeenChats().filter(chat => !chat.isGroup)
+  const contacts = seenContacts.map(chat => ({
+    jid: chat.jid,
+    name: contactNames[chat.jid] || chat.name || chat.jid,
+    isGroup: false
+  }))
+  for (const jid of Object.keys(chatNames)) {
+    if (!isJidGroup(jid) && !contacts.some(contact => contact.jid === jid)) {
+      contacts.push({ jid, name: chatNames[jid] || jid, isGroup: false })
+    }
+  }
+  for (const jid of Object.keys(contactNames)) {
+    if (!isJidGroup(jid) && !contacts.some(contact => contact.jid === jid)) {
+      contacts.push({ jid, name: contactNames[jid] || jid, isGroup: false })
+    }
+  }
+  return [...groups, ...contacts]
 }
 
 function wipeAuth() {
