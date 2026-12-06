@@ -1,9 +1,0 @@
-*.session
-*.session-journal
-*.log
-logs/
-tmp_uploads/
-uploads_tmp/
-.pytest_cache/
-.venv/
-venv/
