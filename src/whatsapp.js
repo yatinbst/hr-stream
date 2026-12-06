@@ -302,6 +302,11 @@ export async function start(accountId = getActiveAccountId(), accountName) {
         // same login is live somewhere else (e.g. the previous container during a rolling redeploy)
         logger.warn('connection replaced by another instance, retrying in 15s')
         reconnect(15_000)
+      } else if (code === 408 && !state.creds.registered) {
+        status = 'starting'; qrDataUrl = null
+        upsertAccount({ id: accountId, name: label, status: 'starting', updatedAt: Date.now() })
+        addLog({ type: 'system', message: 'QR expired. Starting a fresh WhatsApp pairing QR.' })
+        setTimeout(() => { if (alive()) start(accountId, label).catch(e => logger.error(e, 'fresh QR restart failed')) }, 750)
       } else if (code === 428) {
         // 428 is a transient server/socket termination, not evidence of logout.
         // Never wipe auth here: it can destroy an otherwise valid linked session.
