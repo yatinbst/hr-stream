@@ -65,9 +65,14 @@
           <div class="status"><span id="dot" class="dot"></span><strong id="status">starting</strong></div>
           <p id="account" class="muted"></p>
           <img id="qr" alt="WhatsApp QR code" hidden>
+          <div class="field"><label for="accountSelect">Active account</label><select id="accountSelect"></select></div>
           <div class="actions">
+            <button id="addAccount" class="secondary">Add account</button>
             <button id="refresh">Refresh</button>
-            <button id="pair" class="secondary">Pairing code</button>
+          </div>
+          <div class="field" style="margin-top:14px"><label for="pairPhone">WhatsApp number with country code</label><input id="pairPhone" type="tel" inputmode="tel" placeholder="+91 98765 43210"></div>
+          <div class="actions">
+            <button id="pair" class="secondary">Get pairing code</button>
             <button id="waLogout" class="danger">Disconnect</button>
           </div>
         </aside>
@@ -97,7 +102,7 @@
 
     async function refresh() {
       try {
-        const [status, qr, rules, logs, chats] = await Promise.all([api('/status'), api('/qr'), api('/rules'), api('/logs?limit=100'), api('/chats')]);
+        const [status, qr, rules, logs, chats, accountData] = await Promise.all([api('/status'), api('/qr'), api('/rules'), api('/logs?limit=100'), api('/chats'), api('/accounts')]);
         document.getElementById('status').textContent = status.status;
         document.getElementById('dot').className = 'dot ' + status.status;
         document.getElementById('account').textContent = status.me ? status.me.name || status.me.id : '';
@@ -108,6 +113,7 @@
           .filter((chat, index, all) => chat?.jid && all.findIndex(c => c.jid === chat.jid) === index)
           .map(chat => `<option value="${escapeHtml(chat.jid)}">${escapeHtml(chat.name || chat.jid)}</option>`).join('');
         document.getElementById('chatOptions').innerHTML = chatOptions;
+        document.getElementById('accountSelect').innerHTML = accountData.accounts.map(account => `<option value="${escapeHtml(account.id)}" ${account.active ? 'selected' : ''}>${escapeHtml(account.name)} · ${escapeHtml(account.status || 'starting')}</option>`).join('');
       } catch (e) { if (e.message === 'unauthorized') lock(); else alert(e.message); }
     }
 
@@ -119,7 +125,9 @@
     document.getElementById('logout').addEventListener('click', lock);
     document.getElementById('refresh').addEventListener('click', refresh);
     document.getElementById('waLogout').addEventListener('click', async () => { if(confirm('Disconnect WhatsApp?')) { await api('/logout', {method:'POST'}); refresh(); } });
-    document.getElementById('pair').addEventListener('click', async () => { const phone=prompt('WhatsApp phone number with country code'); if(phone) { try { const r=await api('/pairing-code',{method:'POST',body:JSON.stringify({phone})}); prompt('Pairing code', r.code); } catch(e){alert(e.message)} } });
+    document.getElementById('pair').addEventListener('click', async () => { const phone=document.getElementById('pairPhone').value.trim(); if(phone) { try { const r=await api('/pairing-code',{method:'POST',body:JSON.stringify({phone})}); alert('Pairing code: ' + r.code); } catch(e){alert(e.message)} } else { alert('Enter WhatsApp number with country code, for example +91 9876543210'); } });
+    document.getElementById('addAccount').addEventListener('click', async () => { const name=prompt('Account name'); if(name) { try { await api('/accounts',{method:'POST',body:JSON.stringify({name})}); refresh(); } catch(e){alert(e.message)} } });
+    document.getElementById('accountSelect').addEventListener('change', async e => { try { await api('/accounts/'+encodeURIComponent(e.target.value)+'/switch',{method:'POST'}); refresh(); } catch(x){alert(x.message)} });
 
     document.getElementById('ruleForm').addEventListener('submit', async e => { e.preventDefault(); try { await api('/rules',{method:'POST',body:JSON.stringify({name:document.getElementById('ruleName').value,sources:document.getElementById('ruleSources').value.split(',').map(s=>s.trim()),destination:document.getElementById('ruleDestination').value,enabled:true,showSender:true,textOnly:false})}); e.target.reset(); refresh(); } catch(x){alert(x.message)} });
     document.getElementById('rules').addEventListener('click', async e => { const id=e.target.dataset.toggle||e.target.dataset.delete; if(!id)return; try { if(e.target.dataset.delete) await api('/rules/'+id,{method:'DELETE'}); else await api('/rules/'+id,{method:'PATCH',body:JSON.stringify({enabled:e.target.dataset.enabled==='true'})}); refresh(); } catch(x){alert(x.message)} });

@@ -1,5 +1,6 @@
 import fs from 'node:fs'
 import path from 'node:path'
+import crypto from 'node:crypto'
 import pino from 'pino'
 import QRCode from 'qrcode'
 import makeWASocket, {
@@ -8,7 +9,7 @@ import makeWASocket, {
   getContentType, normalizeMessageContent, jidNormalizedUser, isJidGroup, isJidStatusBroadcast
 } from 'baileys'
 import { config } from './config.js'
-import { getRules, getSeenChats, rememberChat, addLog } from './store.js'
+import { getRules, getSeenChats, rememberChat, addLog, getAccounts, getActiveAccountId, upsertAccount, setActiveAccountId, removeAccount } from './store.js'
 import { enqueue } from './limiter.js'
 
 const logger = pino({ level: config.logLevel })
@@ -21,6 +22,8 @@ let retry = 0
 let groupNames = {}
 let chatNames = {}
 let contactNames = {}
+let activeAccountId = getActiveAccountId()
+let closeAuth = null
 const seenIds = new Set()          // de-dupe message ids
 const SKIP_TYPES = new Set([
   'protocolMessage', 'reactionMessage', 'senderKeyDistributionMessage',
@@ -45,12 +48,18 @@ export function toJid(input) {
   return null
 }
 
-export async function start() {
-  fs.mkdirSync(AUTH_DIR(), { recursive: true })
-  fs.mkdirSync(path.dirname(config.authDbPath), { recursive: true })
-  const sqliteAuth = await useSqliteAuthState({ dbPath: config.authDbPath })
+export async function start(accountId = getActiveAccountId(), accountName = 'WhatsApp') {
+  activeAccountId = accountId
+  setActiveAccountId(accountId)
 
-  if (fs.existsSync(path.join(AUTH_DIR(), 'creds.json'))) {
+  fs.mkdirSync(AUTH_DIR(), { recursive: true })
+  const authDbPath = accountId === 'default'
+    ? config.authDbPath
+    : path.join(config.dataDir, 'accounts', accountId, 'auth.db')
+  fs.mkdirSync(path.dirname(authDbPath), { recursive: true })
+  const sqliteAuth = await useSqliteAuthState({ dbPath: authDbPath })
+
+  if (accountId === 'default' && fs.existsSync(path.join(AUTH_DIR(), 'creds.json'))) {
     const legacyAuth = await useMultiFileAuthState(AUTH_DIR())
     try {
       await migrateAuthState({ from: legacyAuth.state, to: sqliteAuth.state, logger })
@@ -59,7 +68,9 @@ export async function start() {
     }
   }
 
+  closeAuth = sqliteAuth.close
   const { state, saveCreds } = sqliteAuth
+  upsertAccount({ id: accountId, name: accountName, status: 'starting', updatedAt: Date.now() })
   let version
   try { ({ version } = await fetchLatestBaileysVersion()) } catch { /* use built-in */ }
 
@@ -78,10 +89,12 @@ export async function start() {
   sock.ev.on('connection.update', async ({ connection, lastDisconnect, qr }) => {
     if (qr) {
       status = 'qr'
+      upsertAccount({ id: activeAccountId, name: accountName, status: 'qr', updatedAt: Date.now() })
       qrDataUrl = await QRCode.toDataURL(qr, { margin: 1, width: 320 })
     }
     if (connection === 'open') {
       status = 'open'; qrDataUrl = null; retry = 0
+      upsertAccount({ id: activeAccountId, name: accountName, status: 'open', phone: sock.user?.id?.split(':')[0] || null, updatedAt: Date.now() })
       addLog({ type: 'system', message: `Connected as ${sock.user?.id}` })
       refreshGroups()
     }
@@ -94,6 +107,7 @@ export async function start() {
         setTimeout(start, 2000)
       } else {
         status = 'reconnecting'
+        upsertAccount({ id: activeAccountId, name: accountName, status: 'reconnecting', updatedAt: Date.now() })
         const delay = Math.min(60_000, 2000 * 2 ** retry++)
         logger.warn({ code }, `connection closed, retrying in ${delay}ms`)
         setTimeout(start, delay)
@@ -167,19 +181,67 @@ function wipeAuth() {
   try { fs.rmSync(AUTH_DIR(), { recursive: true, force: true }) } catch {}
 }
 
-export async function logout() {
+export async function logout(accountId = getActiveAccountId()) {
   try { await sock?.logout() } catch {}
-  wipeAuth()
+  try { closeAuth?.() } catch {}
+  closeAuth = null
+  if (accountId === 'default') {
+    for (const suffix of ['', '-shm', '-wal']) fs.rmSync(`${config.authDbPath}${suffix}`, { force: true })
+    wipeAuth()
+  } else {
+    fs.rmSync(path.join(config.dataDir, 'accounts', accountId), { recursive: true, force: true })
+  }
+  removeAccount(accountId)
   status = 'logged_out'; qrDataUrl = null
-  setTimeout(start, 1000)
+  setTimeout(() => start(getActiveAccountId()), 1000)
 }
 
 export async function requestPairingCode(phone) {
   if (!sock) throw new Error('Socket not ready')
   if (sock.authState.creds.registered) throw new Error('Already logged in')
-  const digits = String(phone).replace(/\D/g, '')
-  if (digits.length < 8 || digits.length > 15) throw new Error('Invalid phone number')
-  return sock.requestPairingCode(digits)
+  const raw = String(phone || '').trim()
+  if (!raw.startsWith('+')) {
+    throw new Error('Enter phone number with country code, for example +91 9876543210')
+  }
+  const normalized = raw.slice(1).replace(/\D/g, '')
+  if (!normalized || normalized.length < 8 || normalized.length > 15) {
+    throw new Error('Enter phone number with country code, for example +91 9876543210')
+  }
+  return sock.requestPairingCode(normalized)
+}
+
+export function listAccounts() {
+  const accounts = getAccounts()
+  if (!accounts.length) {
+    upsertAccount({ id: 'default', name: 'Primary account', status, updatedAt: Date.now() })
+  }
+  return getAccounts().map(account => ({ ...account, active: account.id === getActiveAccountId() }))
+}
+
+export function createAccount(name) {
+  const cleanName = String(name || '').trim().slice(0, 50)
+  if (!cleanName) throw new Error('Account name is required')
+  const id = `${cleanName.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 24) || 'account'}-${crypto.randomUUID().slice(0, 8)}`
+  upsertAccount({ id, name: cleanName, status: 'starting', updatedAt: Date.now() })
+  setActiveAccountId(id)
+  return { id, name: cleanName }
+}
+
+export async function switchAccount(accountId) {
+  const account = getAccounts().find(item => item.id === accountId)
+  if (!account) throw new Error('Account not found')
+  try { await sock?.end?.(true) } catch {}
+  try { closeAuth?.() } catch {}
+  closeAuth = null
+  sock = null
+  status = 'starting'; qrDataUrl = null
+  setActiveAccountId(accountId)
+  await start(accountId, account.name)
+  return account
+}
+
+export function getActiveAccountIdValue() {
+  return getActiveAccountId()
 }
 
 function chatCandidates(key) {

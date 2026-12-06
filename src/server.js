@@ -8,7 +8,7 @@ import rateLimit from 'express-rate-limit'
 import { config } from './config.js'
 import { getRules, addRule, updateRule, deleteRule, getLogs } from './store.js'
 import { limiterStats } from './limiter.js'
-import { getStatus, getQr, listChats, logout, requestPairingCode, toJid } from './whatsapp.js'
+import { getStatus, getQr, listChats, logout, requestPairingCode, toJid, listAccounts, createAccount, switchAccount, getActiveAccountIdValue } from './whatsapp.js'
 
 const keyBuf = () => crypto.createHash('sha256').update(config.apiKey).digest()
 
@@ -64,12 +64,23 @@ export function createServer() {
   api.use(rateLimit({ windowMs: 60_000, limit: 120, standardHeaders: 'draft-7', legacyHeaders: false }))
   api.use(requireKey)
 
-  api.get('/status', (_q, res) => res.json({ ...getStatus(), limiter: limiterStats() }))
+  api.get('/status', (_q, res) => res.json({ ...getStatus(), limiter: limiterStats(), activeAccountId: getActiveAccountIdValue() }))
   api.get('/qr', (_q, res) => res.json({ qr: getQr() }))
   api.post('/pairing-code', async (req, res, next) => {
     try { res.json({ code: await requestPairingCode(req.body?.phone) }) } catch (e) { e.status = 400; next(e) }
   })
   api.post('/logout', async (_q, res) => { await logout(); res.json({ ok: true }) })
+  api.get('/accounts', (_q, res) => res.json({ accounts: listAccounts() }))
+  api.post('/accounts', async (req, res, next) => {
+    try {
+      const account = createAccount(req.body?.name)
+      await switchAccount(account.id)
+      res.status(201).json(account)
+    } catch (e) { e.status = 400; next(e) }
+  })
+  api.post('/accounts/:id/switch', async (req, res, next) => {
+    try { res.json(await switchAccount(req.params.id)) } catch (e) { e.status = 400; next(e) }
+  })
 
   api.get('/chats', async (_q, res, next) => {
     try {

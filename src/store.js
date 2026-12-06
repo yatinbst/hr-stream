@@ -7,7 +7,7 @@ const FILE = () => path.join(config.dataDir, 'store.json')
 const MAX_LOGS = 500
 const MAX_SEEN = 1000
 
-const state = { rules: [], seenChats: {}, logs: [] }
+const state = { rules: [], seenChats: {}, logs: [], accounts: [], activeAccountId: 'default' }
 let saveTimer = null
 
 export function loadStore() {
@@ -17,6 +17,8 @@ export function loadStore() {
     state.rules = Array.isArray(raw.rules) ? raw.rules : []
     state.seenChats = raw.seenChats && typeof raw.seenChats === 'object' ? raw.seenChats : {}
     state.logs = Array.isArray(raw.logs) ? raw.logs.slice(-MAX_LOGS) : []
+    state.accounts = Array.isArray(raw.accounts) ? raw.accounts : []
+    state.activeAccountId = typeof raw.activeAccountId === 'string' ? raw.activeAccountId : 'default'
   } catch (e) {
     if (e.code !== 'ENOENT') console.error('Could not read store, starting empty:', e.message)
   }
@@ -71,6 +73,34 @@ export function rememberChat(jid, name, isGroup) {
   scheduleSave()
 }
 export const getSeenChats = () => Object.values(state.seenChats)
+
+// ---------- accounts ----------
+export const getAccounts = () => state.accounts
+export const getActiveAccountId = () => state.activeAccountId
+
+export function upsertAccount(account) {
+  const index = state.accounts.findIndex(item => item.id === account.id)
+  if (index >= 0) state.accounts[index] = { ...state.accounts[index], ...account }
+  else state.accounts.push(account)
+  scheduleSave()
+  return account
+}
+
+export function setActiveAccountId(accountId) {
+  if (!state.accounts.some(account => account.id === accountId)) return false
+  state.activeAccountId = accountId
+  scheduleSave()
+  return true
+}
+
+export function removeAccount(accountId) {
+  state.accounts = state.accounts.filter(account => account.id !== accountId)
+  if (state.activeAccountId === accountId) {
+    state.activeAccountId = state.accounts[0]?.id || 'default'
+  }
+  scheduleSave()
+  return state.activeAccountId
+}
 
 // ---------- logs ----------
 export function addLog(entry) {
