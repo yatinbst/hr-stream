@@ -6,7 +6,7 @@ function int(name, def) {
 }
 
 export const config = {
-  port: int('PORT', 3000),
+  port: int('PORT', 8080),
   apiKey: process.env.API_KEY || '',
   dashboardOrigins: (process.env.DASHBOARD_ORIGIN || '')
     .split(',').map(s => s.trim()).filter(Boolean),

@@ -6,5 +6,5 @@ RUN npm install --omit=dev && npm cache clean --force
 COPY src ./src
 RUN mkdir -p /data && chown -R node:node /data /app
 USER node
-EXPOSE 3000
+EXPOSE 8080
 CMD ["node", "src/index.js"]
