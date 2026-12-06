@@ -9,7 +9,7 @@ import rateLimit from 'express-rate-limit'
 import { config } from './config.js'
 import { getRules, addRule, updateRule, deleteRule, getLogs } from './store.js'
 import { limiterStats } from './limiter.js'
-import { getStatus, getQr, listChats, logout, requestPairingCode, toJid, listAccounts, createAccount, switchAccount, getActiveAccountIdValue, modifyChat, restartSession, refreshContactsByPhones, inspectChat, fetchChatHistory, updateOwnProfile, getMessages } from './whatsapp.js'
+import { getStatus, getQr, listChats, logout, requestPairingCode, toJid, listAccounts, createAccount, switchAccount, getActiveAccountIdValue, renameAccount, deleteAccount, modifyChat, restartSession, refreshContactsByPhones, inspectChat, fetchChatHistory, updateOwnProfile, getMessages } from './whatsapp.js'
 import { authStats } from './database.js'
 import { exportAuthFiles, importAuthFiles } from './authState.js'
 import { remoteEnabled } from './remote.js'
@@ -136,6 +136,12 @@ export function createServer() {
   })
   api.post('/accounts/:id/switch', async (req, res, next) => {
     try { res.json(await switchAccount(req.params.id)) } catch (e) { e.status = 400; next(e) }
+  })
+  api.patch('/accounts/:id', (req, res, next) => {
+    try { res.json(renameAccount(req.params.id, req.body?.name)) } catch (e) { e.status = e.status || 400; next(e) }
+  })
+  api.delete('/accounts/:id', async (req, res, next) => {
+    try { res.json(await deleteAccount(req.params.id)) } catch (e) { e.status = e.status || 400; next(e) }
   })
 
   api.get('/chats/:jid/inspect', async (req, res, next) => {

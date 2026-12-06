@@ -93,6 +93,16 @@ export function setActiveAccountId(accountId) {
   return true
 }
 
+export function renameAccount(accountId, name) {
+  const account = state.accounts.find(item => item.id === accountId)
+  if (!account) return null
+  const cleanName = String(name || '').trim().slice(0, 50)
+  if (!cleanName) throw new Error('Account name is required')
+  account.name = cleanName
+  scheduleSave()
+  return account
+}
+
 export function removeAccount(accountId) {
   state.accounts = state.accounts.filter(account => account.id !== accountId)
   if (state.activeAccountId === accountId) {

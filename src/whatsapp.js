@@ -9,7 +9,7 @@ import makeWASocket, {
   isJidBroadcast, isJidNewsletter, isLidUser, isPnUser, toNumber
 } from 'baileys'
 import { config } from './config.js'
-import { getRules, getSeenChats, addLog, getAccounts, getActiveAccountId, upsertAccount, setActiveAccountId, removeAccount } from './store.js'
+import { getRules, getSeenChats, addLog, getAccounts, getActiveAccountId, upsertAccount, setActiveAccountId, renameAccount as renameAccountInStore, removeAccount } from './store.js'
 import { enqueue } from './limiter.js'
 import {
   initDatabase, upsertChats, upsertContacts, upsertBusinessProfile, insertMessages, listDatabaseChats,
@@ -197,10 +197,13 @@ export async function start(accountId = getActiveAccountId(), accountName) {
   })
   const mySock = sock
 
+  let reconnectTimer = null
   const reconnect = delay => {
     status = 'reconnecting'
     upsertAccount({ id: accountId, name: label, status: 'reconnecting', updatedAt: Date.now() })
-    setTimeout(() => {
+    if (reconnectTimer) clearTimeout(reconnectTimer)
+    reconnectTimer = setTimeout(() => {
+      reconnectTimer = null
       if (!alive()) return
       start(accountId, label).catch(e => { logger.error(e, 'restart failed'); reconnect(Math.min(60_000, delay * 2)) })
     }, delay)
@@ -239,6 +242,11 @@ export async function start(accountId = getActiveAccountId(), accountName) {
         // same login is live somewhere else (e.g. the previous container during a rolling redeploy)
         logger.warn('connection replaced by another instance, retrying in 15s')
         reconnect(15_000)
+      } else if (code === 428) {
+        // WhatsApp terminated the socket before it became stable. Back off to avoid a reconnect storm.
+        const delay = Math.min(60_000, 15_000 * 2 ** Math.min(retry++, 2))
+        logger.warn({ code }, `connection terminated, reconnecting in ${delay}ms`)
+        reconnect(delay)
       } else {
         const delay = Math.min(60_000, 2000 * 2 ** retry++)
         logger.warn({ code }, `connection closed, retrying in ${delay}ms`)
@@ -442,6 +450,35 @@ export function createAccount(name) {
   upsertAccount({ id, name: cleanName, status: 'starting', updatedAt: Date.now() })
   setActiveAccountId(id)
   return { id, name: cleanName }
+}
+
+export function renameAccount(accountId, name) {
+  const account = renameAccountInStore(accountId, name)
+  if (!account) throw new Error('Account not found')
+  return account
+}
+
+export async function deleteAccount(accountId) {
+  const account = getAccounts().find(item => item.id === accountId)
+  if (!account) throw new Error('Account not found')
+  const active = accountId === getActiveAccountId()
+
+  if (active) generation++
+  try { await sock?.end?.(undefined) } catch {}
+  try { closeAuth?.() } catch {}
+  closeAuth = null
+  if (active) sock = null
+  wipeAuthState(accountId)
+  try { fs.rmSync(legacyAuthDir(accountId), { recursive: true, force: true }) } catch {}
+  if (accountId !== 'default') {
+    try { fs.rmSync(path.join(config.dataDir, 'accounts', accountId), { recursive: true, force: true }) } catch {}
+  }
+  const nextId = removeAccount(accountId)
+  if (active) {
+    status = 'starting'; qrDataUrl = null
+    setTimeout(() => start(nextId).catch(e => logger.error(e, 'restart failed')), 500)
+  }
+  return { ok: true, activeAccountId: nextId }
 }
 
 export async function restartSession() {
