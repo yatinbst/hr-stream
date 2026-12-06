@@ -1,0 +1,119 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>WhatsApp Forwarder</title>
+  <style>
+    :root { color-scheme: light; --ink:#17221c; --muted:#66736b; --green:#16794a; --green2:#25a66a; --line:#dfe6e1; --panel:#fff; --bg:#f2f5f3; }
+    * { box-sizing:border-box; }
+    body { margin:0; background:var(--bg); color:var(--ink); font-family:"Aptos", "Segoe UI", sans-serif; }
+    header { height:64px; display:flex; align-items:center; justify-content:space-between; padding:0 24px; background:#fff; border-bottom:1px solid var(--line); }
+    h1,h2,h3,p { margin-top:0; }
+    h1 { font-size:18px; margin:0; }
+    h2 { font-size:16px; }
+    button,input,select { font:inherit; }
+    button { border:0; border-radius:6px; padding:9px 13px; background:var(--green); color:#fff; cursor:pointer; }
+    button.secondary { background:#edf3ef; color:var(--ink); }
+    button.danger { background:#a53d3d; }
+    button:disabled { opacity:.55; cursor:not-allowed; }
+    main { max-width:1180px; margin:auto; padding:24px; }
+    .grid { display:grid; grid-template-columns:280px minmax(0,1fr); gap:16px; }
+    .panel { background:var(--panel); border:1px solid var(--line); border-radius:8px; padding:16px; }
+    .status { display:flex; gap:8px; align-items:center; }
+    .dot { width:9px; height:9px; border-radius:50%; background:#9ba49e; }
+    .dot.open { background:var(--green2); }
+    .dot.qr { background:#d89520; }
+    .muted { color:var(--muted); }
+    #qr { width:240px; max-width:100%; display:block; margin:12px auto; }
+    .actions { display:flex; gap:8px; flex-wrap:wrap; }
+    table { width:100%; border-collapse:collapse; }
+    th,td { text-align:left; padding:10px 8px; border-bottom:1px solid var(--line); }
+    th { color:var(--muted); font-size:12px; }
+    .field { display:grid; gap:6px; margin-bottom:12px; }
+    input,select { width:100%; border:1px solid var(--line); border-radius:6px; padding:9px 10px; background:#fff; }
+    #login { max-width:380px; margin:100px auto; }
+    #login form { display:grid; gap:12px; }
+    #app { display:none; }
+    .logs { max-height:280px; overflow:auto; }
+    @media (max-width:760px) { .grid { grid-template-columns:1fr; } main { padding:16px; } header { padding:0 16px; } }
+  </style>
+</head>
+<body>
+  <section id="login" class="panel">
+    <h1>WhatsApp Forwarder</h1>
+    <p class="muted">Enter the API key configured on this server.</p>
+    <form id="loginForm">
+      <div class="field"><label for="apiKey">API key</label><input id="apiKey" type="password" required></div>
+      <button type="submit">Open dashboard</button>
+    </form>
+  </section>
+
+  <div id="app">
+    <header><h1>WhatsApp Forwarder</h1><button id="logout" class="secondary">Lock dashboard</button></header>
+    <main>
+      <div class="grid">
+        <aside class="panel">
+          <h2>Connection</h2>
+          <div class="status"><span id="dot" class="dot"></span><strong id="status">starting</strong></div>
+          <p id="account" class="muted"></p>
+          <img id="qr" alt="WhatsApp QR code" hidden>
+          <div class="actions">
+            <button id="refresh">Refresh</button>
+            <button id="pair" class="secondary">Pairing code</button>
+            <button id="waLogout" class="danger">Disconnect</button>
+          </div>
+        </aside>
+        <section class="panel">
+          <h2>Forwarding rules</h2>
+          <form id="ruleForm">
+            <div class="field"><label>Name</label><input id="ruleName" required></div>
+            <div class="field"><label>Source chat JIDs or numbers (comma separated)</label><input id="ruleSources" required></div>
+            <div class="field"><label>Destination chat JID or number</label><input id="ruleDestination" required></div>
+            <div class="actions"><button type="submit">Add rule</button></div>
+          </form>
+          <table><thead><tr><th>Name</th><th>Enabled</th><th>Destination</th><th></th></tr></thead><tbody id="rules"></tbody></table>
+        </section>
+      </div>
+      <section class="panel" style="margin-top:16px">
+        <h2>Recent activity</h2>
+        <div id="logs" class="logs muted">Loading...</div>
+      </section>
+    </main>
+  </div>
+
+  <script>
+    let key = sessionStorage.getItem('wa_api_key') || '';
+    const api = (path, options = {}) => fetch('/api' + path, { ...options, headers: { 'Authorization': 'Bearer ' + key, 'Content-Type': 'application/json', ...(options.headers || {}) } }).then(async r => { const d = await r.json().catch(() => ({})); if (!r.ok) throw new Error(d.error || r.statusText); return d; });
+    const login = document.getElementById('login');
+    const app = document.getElementById('app');
+
+    async function refresh() {
+      try {
+        const [status, qr, rules, logs] = await Promise.all([api('/status'), api('/qr'), api('/rules'), api('/logs?limit=100')]);
+        document.getElementById('status').textContent = status.status;
+        document.getElementById('dot').className = 'dot ' + status.status;
+        document.getElementById('account').textContent = status.me ? status.me.name || status.me.id : '';
+        const img = document.getElementById('qr'); img.hidden = !qr.qr; if (qr.qr) img.src = qr.qr;
+        document.getElementById('rules').innerHTML = rules.rules.map(r => `<tr><td>${escapeHtml(r.name)}</td><td>${r.enabled ? 'Yes' : 'No'}</td><td>${escapeHtml(r.destination)}</td><td><button class="secondary" data-toggle="${r.id}" data-enabled="${!r.enabled}">${r.enabled ? 'Disable' : 'Enable'}</button> <button class="danger" data-delete="${r.id}">Delete</button></td></tr>`).join('');
+        document.getElementById('logs').innerHTML = logs.logs.length ? logs.logs.map(x => `<div>${escapeHtml(JSON.stringify(x))}</div>`).join('') : 'No activity yet.';
+      } catch (e) { if (e.message === 'unauthorized') lock(); else alert(e.message); }
+    }
+
+    function escapeHtml(value) { const e=document.createElement('div'); e.textContent=String(value); return e.innerHTML; }
+    function unlock() { login.style.display='none'; app.style.display='block'; refresh(); }
+    function lock() { sessionStorage.removeItem('wa_api_key'); key=''; app.style.display='none'; login.style.display='block'; }
+
+    document.getElementById('loginForm').addEventListener('submit', async e => { e.preventDefault(); key=document.getElementById('apiKey').value.trim(); try { await api('/status'); sessionStorage.setItem('wa_api_key', key); unlock(); } catch (x) { alert(x.message); } });
+    document.getElementById('logout').addEventListener('click', lock);
+    document.getElementById('refresh').addEventListener('click', refresh);
+    document.getElementById('waLogout').addEventListener('click', async () => { if(confirm('Disconnect WhatsApp?')) { await api('/logout', {method:'POST'}); refresh(); } });
+    document.getElementById('pair').addEventListener('click', async () => { const phone=prompt('WhatsApp phone number with country code'); if(phone) { try { const r=await api('/pairing-code',{method:'POST',body:JSON.stringify({phone})}); prompt('Pairing code', r.code); } catch(e){alert(e.message)} } });
+
+    document.getElementById('ruleForm').addEventListener('submit', async e => { e.preventDefault(); try { await api('/rules',{method:'POST',body:JSON.stringify({name:document.getElementById('ruleName').value,sources:document.getElementById('ruleSources').value.split(',').map(s=>s.trim()),destination:document.getElementById('ruleDestination').value,enabled:true,showSender:true,textOnly:false})}); e.target.reset(); refresh(); } catch(x){alert(x.message)} });
+    document.getElementById('rules').addEventListener('click', async e => { const id=e.target.dataset.toggle||e.target.dataset.delete; if(!id)return; try { if(e.target.dataset.delete) await api('/rules/'+id,{method:'DELETE'}); else await api('/rules/'+id,{method:'PATCH',body:JSON.stringify({enabled:e.target.dataset.enabled==='true'})}); refresh(); } catch(x){alert(x.message)} });
+
+    if (key) unlock();
+  </script>
+</body>
+</html>

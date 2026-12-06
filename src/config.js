@@ -1,3 +1,4 @@
+import 'dotenv/config'
 import path from 'node:path'
 
 function int(name, def) {
