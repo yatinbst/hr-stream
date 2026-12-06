@@ -158,6 +158,10 @@ export async function start(accountId = getActiveAccountId(), accountName = 'Wha
     }
   })
 
+  sock.ev.on('messaging-history.set', event => {
+    addLog({ type: 'history', jid: event?.chats?.[0]?.id || null, messages: event?.messages?.length || 0, isLatest: event?.isLatest || false })
+  })
+
   sock.ev.on('messages.upsert', ({ messages, type }) => {
     if (type !== 'notify') return // ignore history/appends so nothing old floods out
     for (const m of messages) {
@@ -288,6 +292,41 @@ export async function requestPairingCode(phone) {
     throw new Error('Enter phone number with country code, for example +91 9876543210')
   }
   return sock.requestPairingCode(normalized)
+}
+
+export async function inspectChat(jid, highResPicture = false) {
+  if (status !== 'open' || !sock) throw new Error('WhatsApp is not connected')
+  const normalized = toJid(jid)
+  if (!normalized) throw new Error('Invalid JID')
+  const [registered] = await sock.onWhatsApp(normalized) || []
+  const [statusResult] = await sock.fetchStatus(normalized) || []
+  const businessProfile = await sock.getBusinessProfile(normalized).catch(() => null)
+  const profilePicture = await sock.profilePictureUrl(normalized, highResPicture ? 'image' : 'preview').catch(() => null)
+  const result = { jid: normalized, exists: !!registered?.exists, status: statusResult?.status || null, businessProfile, profilePicture }
+  upsertChat({ jid: normalized, name: contactNames[normalized] || chatNames[normalized] || normalized, isGroup: isJidGroup(normalized), businessProfile, profilePicture })
+  if (businessProfile) upsertBusinessProfile(normalized, businessProfile)
+  return result
+}
+
+export async function fetchChatHistory(jid, quantity = 50, oldestMessage) {
+  if (status !== 'open' || !sock) throw new Error('WhatsApp is not connected')
+  const normalized = toJid(jid)
+  if (!normalized) throw new Error('Invalid JID')
+  const count = Math.min(50, Math.max(1, Number(quantity) || 50))
+  if (!oldestMessage?.key || !oldestMessage?.messageTimestamp) throw new Error('Provide the oldest known message key and messageTimestamp')
+  const requestId = await sock.fetchMessageHistory(count, oldestMessage.key, oldestMessage.messageTimestamp)
+  addLog({ type: 'history-request', jid: normalized, count, requestId })
+  return { jid: normalized, count, requestId, delivery: 'messaging-history.set' }
+}
+
+export async function updateOwnProfile({ status: profileStatus, name, picture, removePicture }) {
+  if (!sock || status !== 'open') throw new Error('WhatsApp is not connected')
+  if (typeof profileStatus === 'string') await sock.updateProfileStatus(profileStatus.slice(0, 139))
+  if (typeof name === 'string') await sock.updateProfileName(name.slice(0, 25))
+  if (picture) await sock.updateProfilePicture(sock.user.id, picture)
+  if (removePicture) await sock.removeProfilePicture(sock.user.id)
+  addLog({ type: 'profile', message: 'Own profile updated' })
+  return { ok: true }
 }
 
 export async function refreshContactsByPhones(phones) {

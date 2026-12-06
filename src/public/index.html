@@ -136,10 +136,28 @@
       input.dataset.pickerReady = 'true';
       const render = () => {
         const query = input.value.trim().toLowerCase();
-        const exact = (input._chatOptions || []).filter(chat => {
-          const haystack = `${chat.name || ''} ${chat.jid || ''}`.toLowerCase();
-          return !query || haystack.includes(query);
-        });
+        const normalize = value => String(value || '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+        const compact = value => normalize(value).replace(/\s/g, '');
+        const scoreChat = chat => {
+          const name = normalize(chat.name || '');
+          const jid = normalize(chat.jid || '').replace(/ /g, '');
+          if (!query) return 0;
+          if (jid.includes(query) || name === query) return 100;
+          if (name.startsWith(query) || jid.startsWith(query)) return 90;
+          if (name.includes(query) || jid.includes(query)) return 80;
+          const needle = compact(query);
+          const haystack = compact(`${name} ${jid}`);
+          let position = 0;
+          let matched = 0;
+          for (const char of needle) {
+            const found = haystack.indexOf(char, position);
+            if (found < 0) continue;
+            matched++;
+            position = found + 1;
+          }
+          return matched === needle.length ? 50 : 0;
+        };
+        const exact = (input._chatOptions || []).map(chat => ({ chat, score: scoreChat(chat) })).filter(item => query ? item.score > 0 : true).sort((a, b) => b.score - a.score || String(a.chat.name || '').localeCompare(String(b.chat.name || ''))).map(item => item.chat);
         menu.innerHTML = exact.length
           ? exact.map(chat => `<button type="button" class="chat-option" data-jid="${escapeHtml(chat.jid)}"><span><span class="chat-option-name">${escapeHtml(chat.name || chat.jid)}</span><span class="chat-option-jid">${escapeHtml(chat.jid)}</span></span><span class="chat-option-type">${chat.isGroup ? 'Group' : 'Chat'}</span></button>`).join('')
           : `<div class="chat-empty">No matching chat. You can enter a complete JID or +number.</div>`;

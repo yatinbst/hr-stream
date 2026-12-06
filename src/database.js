@@ -45,7 +45,7 @@ export async function initDatabase() {
     db = new SQL.Database()
   }
   db.run(`CREATE TABLE IF NOT EXISTS session_files (account_id TEXT, name TEXT, content TEXT NOT NULL, updated_at INTEGER, PRIMARY KEY(account_id, name));`)
-  db.run(`CREATE TABLE IF NOT EXISTS chats (jid TEXT PRIMARY KEY, name TEXT, is_group INTEGER DEFAULT 0, phone TEXT, business_profile TEXT, updated_at INTEGER);`)
+  db.run(`CREATE TABLE IF NOT EXISTS chats (jid TEXT PRIMARY KEY, name TEXT, is_group INTEGER DEFAULT 0, phone TEXT, business_profile TEXT, profile_picture TEXT, status TEXT, updated_at INTEGER);`)
   db.run(`CREATE TABLE IF NOT EXISTS business_profiles (jid TEXT PRIMARY KEY, profile TEXT NOT NULL, updated_at INTEGER);`)
   persistDatabase()
   return db
@@ -90,7 +90,11 @@ export function restoreAuthDirectory(accountId, authDir) {
 
 export function upsertChat(chat) {
   if (!db || !chat?.jid) return
-  db.run(`INSERT INTO chats(jid,name,is_group,phone,business_profile,updated_at) VALUES(?,?,?,?,?,?) ON CONFLICT(jid) DO UPDATE SET name=excluded.name,is_group=excluded.is_group,phone=excluded.phone,business_profile=excluded.business_profile,updated_at=excluded.updated_at`, [chat.jid, chat.name || chat.jid, chat.isGroup ? 1 : 0, chat.phone || null, chat.businessProfile ? JSON.stringify(chat.businessProfile) : null, Date.now()])
+  db.run(`CREATE TABLE IF NOT EXISTS chats (jid TEXT PRIMARY KEY, name TEXT, is_group INTEGER DEFAULT 0, phone TEXT, business_profile TEXT, profile_picture TEXT, status TEXT, updated_at INTEGER);`)
+  const columns = db.exec(`PRAGMA table_info(chats)`)[0]?.values.map(row => row[1]) || []
+  if (!columns.includes('profile_picture')) db.run(`ALTER TABLE chats ADD COLUMN profile_picture TEXT`)
+  if (!columns.includes('status')) db.run(`ALTER TABLE chats ADD COLUMN status TEXT`)
+  db.run(`INSERT INTO chats(jid,name,is_group,phone,business_profile,profile_picture,status,updated_at) VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(jid) DO UPDATE SET name=excluded.name,is_group=excluded.is_group,phone=excluded.phone,business_profile=COALESCE(excluded.business_profile,business_profile),profile_picture=COALESCE(excluded.profile_picture,profile_picture),status=COALESCE(excluded.status,status),updated_at=excluded.updated_at`, [chat.jid, chat.name || chat.jid, chat.isGroup ? 1 : 0, chat.phone || null, chat.businessProfile ? JSON.stringify(chat.businessProfile) : null, chat.profilePicture || null, chat.status || null, Date.now()])
   persistDatabase()
 }
 
