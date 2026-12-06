@@ -4,7 +4,7 @@ import crypto from 'node:crypto'
 import pino from 'pino'
 import QRCode from 'qrcode'
 import makeWASocket, {
-  Browsers, DisconnectReason, fetchLatestBaileysVersion,
+  Browsers, DisconnectReason,
   getContentType, normalizeMessageContent, jidNormalizedUser, isJidGroup, isJidStatusBroadcast,
   isJidBroadcast, isJidNewsletter, isLidUser, isPnUser, toNumber
 } from 'baileys'
@@ -33,6 +33,7 @@ let seenChatsImported = false
 let activeAccountId = getActiveAccountId()
 let closeAuth = null
 const seenIds = new Set()
+const qrRecoveryAttempts = new Set()
 const lastMessages = new Map()          // de-dupe message ids
 const lidToPn = new Map()               // @lid <-> phone jid pairs learnt from WhatsApp
 const pnToLid = new Map()
@@ -180,17 +181,14 @@ export async function start(accountId = getActiveAccountId(), accountName) {
   closeAuth = authState.close
   const { state, saveCreds } = authState
   upsertAccount({ id: accountId, name: label, status: 'starting', updatedAt: Date.now() })
-  let version
-  try { ({ version } = await fetchLatestBaileysVersion()) } catch { /* use built-in */ }
   if (!alive()) return
 
   sock = makeWASocket({
-    ...(version ? { version } : {}),
     auth: state,
     logger,
-    // A desktop-style registration is what makes WhatsApp send the FULL chat list + history
-    // (incl. people who are not saved contacts). Only matters while pairing a new device.
-    browser: config.fullHistory ? Browsers.macOS('Desktop') : Browsers.baileys(config.deviceName),
+    // Use Baileys' standard browser identity while pairing; an aggressive desktop identity
+    // can make WhatsApp reject a fresh session with 428 before it emits a QR.
+    browser: Browsers.baileys(config.deviceName),
     markOnlineOnConnect: false,     // don't look "always online"
     syncFullHistory: true,
     generateHighQualityLinkPreview: false
@@ -198,6 +196,7 @@ export async function start(accountId = getActiveAccountId(), accountName) {
   const mySock = sock
 
   let reconnectTimer = null
+  let terminatedCount = 0
   const reconnect = delay => {
     status = 'reconnecting'
     upsertAccount({ id: accountId, name: label, status: 'reconnecting', updatedAt: Date.now() })
@@ -222,6 +221,7 @@ export async function start(accountId = getActiveAccountId(), accountName) {
     }
     if (connection === 'open') {
       status = 'open'; qrDataUrl = null; retry = 0; lastError = null
+      qrRecoveryAttempts.delete(accountId)
       upsertAccount({ id: accountId, name: label, status: 'open', phone: mySock.user?.id?.split(':')[0] || null, updatedAt: Date.now() })
       addLog({ type: 'system', message: `Connected as ${mySock.user?.id}` })
       refreshGroups()
@@ -243,10 +243,26 @@ export async function start(accountId = getActiveAccountId(), accountName) {
         logger.warn('connection replaced by another instance, retrying in 15s')
         reconnect(15_000)
       } else if (code === 428) {
-        // WhatsApp terminated the socket before it became stable. Back off to avoid a reconnect storm.
-        const delay = Math.min(60_000, 15_000 * 2 ** Math.min(retry++, 2))
-        logger.warn({ code }, `connection terminated, reconnecting in ${delay}ms`)
-        reconnect(delay)
+        terminatedCount++
+        if (!qrRecoveryAttempts.has(accountId)) {
+          // Partial auth or stale registration can repeatedly return 428. Wipe once and re-pair.
+          qrRecoveryAttempts.add(accountId)
+          status = 'logged_out'; qrDataUrl = null; lastError = null
+          addLog({ type: 'system', message: 'WhatsApp session invalid. Clearing stale login for a fresh QR.' })
+          wipeAuthState(accountId)
+          try { fs.rmSync(legacyAuthDir(accountId), { recursive: true, force: true }) } catch {}
+          setTimeout(() => {
+            if (!alive()) return
+            start(accountId, label).catch(e => logger.error(e, 'QR recovery restart failed'))
+          }, 2000)
+        } else {
+          // Keep unregistered sessions alive long enough to receive and show a QR.
+          const delay = state.creds.registered
+            ? Math.min(60_000, 15_000 * 2 ** Math.min(retry++, 2))
+            : Math.min(30_000, 10_000 * 2 ** Math.min(retry++, 1))
+          logger.warn({ code, registered: state.creds.registered, terminatedCount }, `connection terminated, reconnecting in ${delay}ms`)
+          reconnect(delay)
+        }
       } else {
         const delay = Math.min(60_000, 2000 * 2 ** retry++)
         logger.warn({ code }, `connection closed, retrying in ${delay}ms`)
