@@ -1,4 +1,6 @@
 import crypto from 'node:crypto'
+import path from 'node:path'
+import { fileURLToPath } from 'node:url'
 import express from 'express'
 import helmet from 'helmet'
 import cors from 'cors'
@@ -50,6 +52,9 @@ export function createServer() {
   app.use(express.json({ limit: '20kb' }))
 
   app.get('/health', (_req, res) => res.json({ ok: true }))
+
+  const publicDir = path.join(path.dirname(fileURLToPath(import.meta.url)), 'public')
+  app.get(['/', '/dashboard'], (_req, res) => res.sendFile(path.join(publicDir, 'index.html')))
 
   const api = express.Router()
   api.use(cors({ origin: config.dashboardOrigins, methods: ['GET', 'POST', 'PATCH', 'DELETE'], allowedHeaders: ['Authorization', 'Content-Type'], maxAge: 600 }))
