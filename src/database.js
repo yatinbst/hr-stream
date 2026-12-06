@@ -115,6 +115,7 @@ export function initDatabase() {
     mainDb.run(`CREATE TABLE IF NOT EXISTS business_profiles (jid TEXT PRIMARY KEY, profile TEXT NOT NULL, updated_at INTEGER)`)
     mainDb.run(`CREATE TABLE IF NOT EXISTS messages (jid TEXT NOT NULL, id TEXT NOT NULL, from_me INTEGER DEFAULT 0, participant TEXT, push_name TEXT, ts INTEGER, type TEXT, text TEXT, PRIMARY KEY(jid, id))`)
     mainDb.run(`CREATE INDEX IF NOT EXISTS messages_jid_ts ON messages(jid, ts)`)
+    mainDb.run(`CREATE TABLE IF NOT EXISTS rules (id TEXT PRIMARY KEY, rule_json TEXT NOT NULL, updated_at INTEGER NOT NULL)`)
 
     mainPersist = makePersister(mainFile, () => mainDb, 4000, 20000)
     sessionPersist = makePersister(sessionFile, () => sessionDb, 150, 1000)
@@ -125,6 +126,27 @@ export function initDatabase() {
 }
 
 /** Write everything to disk right now (used on shutdown). */
+export function loadDatabaseRules() {
+  if (!mainDb) return []
+  return q(mainDb, `SELECT rule_json FROM rules ORDER BY updated_at ASC`).map(r => {
+    try { return JSON.parse(r.rule_json) } catch { return null }
+  }).filter(Boolean)
+}
+
+export function upsertDatabaseRule(rule) {
+  if (!mainDb || !rule?.id) return
+  mainDb.run(`INSERT INTO rules(id,rule_json,updated_at) VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET rule_json=excluded.rule_json,updated_at=excluded.updated_at`, [rule.id, JSON.stringify(rule), Date.now()])
+  mainPersist.schedule()
+}
+
+export function deleteDatabaseRule(id) {
+  if (!mainDb) return false
+  const before = q(mainDb, `SELECT COUNT(*) AS n FROM rules WHERE id=?`, [id])[0]?.n || 0
+  mainDb.run(`DELETE FROM rules WHERE id=?`, [id])
+  mainPersist.schedule()
+  return !!before
+}
+
 export function flushDatabase() {
   mainPersist?.now()
   sessionPersist?.now()
@@ -239,6 +261,26 @@ export function upsertContacts(list) {
     }
   })
   mainPersist.schedule()
+}
+
+export function getSenderName(jid) {
+  if (!mainDb || !jid) return null
+  const ids = aliasesOf(jid)
+  const marks = ids.map(() => '?').join(',')
+  const contact = q(mainDb, `SELECT saved_name,push_name,verified_name FROM contacts WHERE jid IN (${marks}) OR lid IN (${marks}) OR pn_jid IN (${marks}) LIMIT 1`, [...ids, ...ids, ...ids])[0]
+  if (contact) {
+    const name = contact.saved_name || contact.verified_name || contact.push_name
+    if (name) return name
+  }
+  const profile = q(mainDb, `SELECT jid,profile FROM business_profiles WHERE jid IN (${marks}) LIMIT 1`, ids)[0]
+  if (profile) {
+    try {
+      const value = JSON.parse(profile.profile)
+      if (value?.name) return value.name
+    } catch {}
+  }
+  const chat = q(mainDb, `SELECT name FROM chats WHERE jid IN (${marks}) OR lid IN (${marks}) OR pn_jid IN (${marks}) LIMIT 1`, [...ids, ...ids, ...ids])[0]
+  return chat?.name || null
 }
 
 export function upsertBusinessProfile(jid, profile) {

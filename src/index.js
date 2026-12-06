@@ -6,8 +6,8 @@ import { initDatabase, flushDatabase } from './database.js'
 import { remoteFlush } from './remote.js'
 
 validateConfig()
-loadStore()
 await initDatabase()
+loadStore()
 if (config.dataDir === '/data') {
   console.log('Session data is configured under persistent path /data')
 }

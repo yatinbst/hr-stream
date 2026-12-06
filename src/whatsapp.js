@@ -13,7 +13,7 @@ import { getRules, getSeenChats, addLog, getAccounts, getActiveAccountId, upsert
 import { enqueue } from './limiter.js'
 import {
   initDatabase, upsertChats, upsertContacts, upsertBusinessProfile, insertMessages, listDatabaseChats,
-  listMessages, oldestMessage as dbOldestMessage, newestMessage as dbNewestMessage, messageCount, linkAliases
+  listMessages, oldestMessage as dbOldestMessage, newestMessage as dbNewestMessage, messageCount, linkAliases, getSenderName
 } from './database.js'
 import { useDbAuthState, wipeAuthState } from './authState.js'
 
@@ -88,7 +88,23 @@ function textOf(content, type) {
     case 'contactsArrayMessage': return '👤 Contacts'
     case 'locationMessage': case 'liveLocationMessage': return '📍 Location'
     case 'pollCreationMessage': case 'pollCreationMessageV2': case 'pollCreationMessageV3': return `📊 ${c?.name || 'Poll'}`
-    default: return `[${String(type).replace(/Message$/, '')}]`
+    default: {
+      const wanted = new Set(['text', 'caption', 'title', 'footer', 'description', 'displayText', 'selectedDisplayText', 'selectedRowId', 'name', 'hydratedContentText', 'hydratedTitleText', 'hydratedFooterText'])
+      const found = []
+      const walk = value => {
+        if (!value) return
+        if (typeof value === 'string') return
+        if (Array.isArray(value)) { for (const item of value) walk(item); return }
+        if (typeof value === 'object') {
+          for (const [key, item] of Object.entries(value)) {
+            if (wanted.has(key) && typeof item === 'string' && item.trim()) found.push(item.trim())
+            else walk(item)
+          }
+        }
+      }
+      walk(content?.[type])
+      return [...new Set(found)].join('\n') || null
+    }
   }
 }
 
@@ -557,9 +573,28 @@ function handleMessage(m) {
     })) continue
     if (rule.textOnly && !['conversation', 'extendedTextMessage'].includes(ctype)) continue
 
-    const sender = m.pushName || (key.participantAlt || key.participant || key.remoteJidAlt || key.remoteJid).split('@')[0]
+    const sourceJid = key.remoteJidAlt || key.remoteJid
+    const sender = m.pushName
+      || getSenderName(sourceJid)
+      || getSenderName(key.remoteJid)
+      || (key.participantAlt || key.participant || sourceJid).split('@')[0]
     const header = isGroup ? `📩 ${sender} · ${chatName || 'Group'}` : `📩 ${sender}`
-    const text = textOf(content, ctype)
+    const templateText = content.templateMessage?.hydratedTemplate?.hydratedFourRowTemplate
+      || content.templateMessage?.hydratedTemplate?.hydratedTitleText
+      || content.templateMessage?.hydratedTemplate?.hydratedFooterText
+      || content.templateButtonReplyMessage?.selectedDisplayText
+      || content.templateMessage?.hydratedTemplate?.hydratedContentText
+      || null
+    const interactiveText = content.interactiveMessage?.body?.text
+      || content.interactiveMessage?.footer?.text
+      || content.interactiveMessage?.title?.text
+      || content.buttonsResponseMessage?.selectedDisplayText
+      || content.listResponseMessage?.title
+      || content.listResponseMessage?.singleSelectReply?.selectedRowId
+      || null
+    const text = textOf(content, ctype) === `[${String(ctype).replace(/Message$/, '')}]`
+      ? (templateText || interactiveText)
+      : textOf(content, ctype)
     const prefix = String(rule.prefix || '').trim()
     const suffix = String(rule.suffix || '').trim()
 

@@ -2,6 +2,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import crypto from 'node:crypto'
 import { config } from './config.js'
+import { loadDatabaseRules, upsertDatabaseRule, deleteDatabaseRule } from './database.js'
 
 const FILE = () => path.join(config.dataDir, 'store.json')
 const MAX_LOGS = 500
@@ -12,16 +13,21 @@ let saveTimer = null
 
 export function loadStore() {
   fs.mkdirSync(config.dataDir, { recursive: true })
+  let raw = {}
   try {
-    const raw = JSON.parse(fs.readFileSync(FILE(), 'utf8'))
-    state.rules = Array.isArray(raw.rules) ? raw.rules : []
-    state.seenChats = raw.seenChats && typeof raw.seenChats === 'object' ? raw.seenChats : {}
-    state.logs = Array.isArray(raw.logs) ? raw.logs.slice(-MAX_LOGS) : []
-    state.accounts = Array.isArray(raw.accounts) ? raw.accounts : []
-    state.activeAccountId = typeof raw.activeAccountId === 'string' ? raw.activeAccountId : 'default'
+    raw = JSON.parse(fs.readFileSync(FILE(), 'utf8'))
   } catch (e) {
     if (e.code !== 'ENOENT') console.error('Could not read store, starting empty:', e.message)
   }
+
+  const jsonRules = Array.isArray(raw.rules) ? raw.rules : []
+  const databaseRules = loadDatabaseRules()
+  state.rules = databaseRules.length ? databaseRules : jsonRules
+  if (!databaseRules.length && jsonRules.length) jsonRules.forEach(upsertDatabaseRule)
+  state.seenChats = raw.seenChats && typeof raw.seenChats === 'object' ? raw.seenChats : {}
+  state.logs = Array.isArray(raw.logs) ? raw.logs.slice(-MAX_LOGS) : []
+  state.accounts = Array.isArray(raw.accounts) ? raw.accounts : []
+  state.activeAccountId = typeof raw.activeAccountId === 'string' ? raw.activeAccountId : 'default'
 }
 
 function scheduleSave() {
@@ -45,20 +51,20 @@ export const getRules = () => state.rules
 
 export function addRule(rule) {
   const r = { id: crypto.randomUUID(), createdAt: new Date().toISOString(), ...rule }
-  state.rules.push(r); scheduleSave(); return r
+  state.rules.push(r); upsertDatabaseRule(r); scheduleSave(); return r
 }
 
 export function updateRule(id, patch) {
   const r = state.rules.find(x => x.id === id)
   if (!r) return null
   Object.assign(r, patch, { id: r.id, createdAt: r.createdAt })
-  scheduleSave(); return r
+  upsertDatabaseRule(r); scheduleSave(); return r
 }
 
 export function deleteRule(id) {
   const before = state.rules.length
   state.rules = state.rules.filter(x => x.id !== id)
-  scheduleSave(); return state.rules.length !== before
+  deleteDatabaseRule(id); scheduleSave(); return state.rules.length !== before
 }
 
 // ---------- chats seen in incoming messages ----------
