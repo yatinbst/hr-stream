@@ -290,6 +290,14 @@ export function upsertBusinessProfile(jid, profile) {
 }
 
 /** messages: [{jid,id,fromMe,participant,pushName,ts,type,text}] */
+export function deletePlaceholderMessages() {
+  if (!mainDb) return 0
+  const before = q(mainDb, `SELECT COUNT(*) AS n FROM messages WHERE type='placeholderMessage'`)[0]?.n || 0
+  mainDb.run(`DELETE FROM messages WHERE type='placeholderMessage'`)
+  mainPersist.schedule()
+  return before
+}
+
 export function insertMessages(list) {
   if (!mainDb || !list?.length) return
   const touched = new Set()

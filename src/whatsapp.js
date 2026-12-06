@@ -12,7 +12,7 @@ import { config } from './config.js'
 import { getRules, getSeenChats, addLog, getAccounts, getActiveAccountId, upsertAccount, setActiveAccountId, renameAccount as renameAccountInStore, removeAccount } from './store.js'
 import { enqueue } from './limiter.js'
 import {
-  initDatabase, upsertChats, upsertContacts, upsertBusinessProfile, insertMessages, listDatabaseChats,
+  initDatabase, upsertChats, upsertContacts, upsertBusinessProfile, insertMessages, deletePlaceholderMessages, listDatabaseChats,
   listMessages, oldestMessage as dbOldestMessage, newestMessage as dbNewestMessage, messageCount, linkAliases, getSenderName
 } from './database.js'
 import { useDbAuthState, wipeAuthState } from './authState.js'
@@ -75,6 +75,42 @@ function rememberMapping(lid, pn) {
   lidToPn.set(lid, pn); pnToLid.set(pn, lid)
 }
 
+function unwrapNestedMessage(content) {
+  return normalizeMessageContent(content) || content
+}
+
+function extractVisibleText(content, type) {
+  const normalized = unwrapNestedMessage(content)
+  const c = normalized?.[type]
+  if (type === 'conversation') return normalized.conversation || null
+  if (type === 'extendedTextMessage') return c?.text || null
+
+  const preferredKeys = new Set([
+    'text', 'caption', 'title', 'footer', 'description', 'displayText',
+    'selectedDisplayText', 'selectedRowId', 'name', 'hydratedContentText',
+    'hydratedTitleText', 'hydratedFooterText', 'singleSelectReply'
+  ])
+  const found = []
+  const walk = value => {
+    if (!value) return
+    if (typeof value === 'string') {
+      if (value.trim()) found.push(value.trim())
+      return
+    }
+    if (Array.isArray(value)) { for (const item of value) walk(item); return }
+    if (typeof value === 'object') {
+      for (const [key, item] of Object.entries(value)) {
+        if (preferredKeys.has(key)) {
+          if (typeof item === 'string' && item.trim()) found.push(item.trim())
+          else walk(item)
+        } else walk(item)
+      }
+    }
+  }
+  walk(normalized)
+  return [...new Set(found)].join('\n') || null
+}
+
 function textOf(content, type) {
   const c = content?.[type]
   switch (type) {
@@ -104,7 +140,7 @@ function textOf(content, type) {
         }
       }
       walk(content?.[type])
-      return [...new Set(found)].join('\n') || null
+      return extractVisibleText(content, type) || null
     }
   }
 }
@@ -153,14 +189,15 @@ function ingestMessages(messages) {
   const links = []
   for (const m of messages || []) {
     const key = m?.key
-    const jid = key?.remoteJidAlt || key?.remoteJid
+    const lidJid = key?.remoteJid
+    const jid = key?.remoteJidAlt || lidJid
     if (skipJid(jid) || !key.id || !m.message) continue
     const content = normalizeMessageContent(m.message)
     const type = content ? getContentType(content) : null
     if (!type || SKIP_TYPES.has(type) || type === 'placeholderMessage') continue
     const ts = num(m.messageTimestamp)
     const isGroup = !!isJidGroup(jid)
-    if (isLidUser(jid) && isPnUser(key.remoteJidAlt)) { rememberMapping(jid, key.remoteJidAlt); links.push({ lid: jid, pn: key.remoteJidAlt }) }
+    if (isLidUser(lidJid) && isPnUser(key.remoteJidAlt)) { rememberMapping(lidJid, key.remoteJidAlt); links.push({ lid: lidJid, pn: key.remoteJidAlt }) }
     msgs.push({
       jid, id: key.id, fromMe: !!key.fromMe, ts, type, text: textOf(content, type),
       participant: isGroup ? (key.participantAlt || key.participant || m.participant || null) : null,
@@ -191,6 +228,7 @@ export async function start(accountId = getActiveAccountId(), accountName) {
   const label = accountName || known?.name || 'WhatsApp'
 
   await initDatabase()
+  deletePlaceholderMessages()
   if (!seenChatsImported) {                      // chats remembered by older versions (store.json)
     seenChatsImported = true
     upsertChats(getSeenChats().filter(c => c?.jid && !skipJid(c.jid)).map(c => ({ jid: c.jid, name: c.name, isGroup: !!c.isGroup })))
@@ -309,9 +347,10 @@ export async function start(accountId = getActiveAccountId(), accountName) {
 
   mySock.ev.on('messages.upsert', ({ messages, type }) => {
     if (!alive()) return
-    try { ingestMessages(messages) } catch (e) { logger.error(e, 'saving messages failed') }   // keep every message (incl. history/appends)
-    if (type !== 'notify') return // only live messages are forwarded, so nothing old floods out
-    for (const m of messages) {
+    try { ingestMessages(messages) } catch (e) { logger.error(e, 'saving messages failed') }
+    // Process every upsert variant; handleMessage applies timestamp, duplicate, placeholder,
+    // source-rule, and rate-limit guards. This avoids dropping live resend/append variants.
+    for (const m of messages || []) {
       try { handleMessage(m) } catch (e) { logger.error(e, 'handleMessage failed') }
     }
   })
@@ -563,6 +602,7 @@ function handleMessage(m) {
   if (!ctype || SKIP_TYPES.has(ctype)) return
   if (ctype === 'placeholderMessage' || m.message?.placeholderMessage) {
     if (key.id) seenIds.delete(key.id)
+    logger.debug({ jid: key.remoteJid, messageId: key.id, type: ctype }, 'placeholder message received; content unavailable')
     return
   }
 
@@ -592,6 +632,9 @@ function handleMessage(m) {
       || content.templateButtonReplyMessage?.selectedDisplayText
       || content.templateMessage?.hydratedTemplate?.hydratedContentText
       || null
+    const buttonTexts = [...(content.buttonsMessage?.buttons || content.templateMessage?.hydratedTemplate?.hydratedButtons || [])]
+      .map(button => button?.buttonText?.displayText || button?.displayText || button?.name || button?.text || button?.rowId || null)
+      .filter(Boolean)
     const interactiveText = content.interactiveMessage?.body?.text
       || content.interactiveMessage?.footer?.text
       || content.interactiveMessage?.title?.text
@@ -621,7 +664,7 @@ function handleMessage(m) {
     const text = (baseText && !/^\[[^\]]+\]$/.test(baseText) ? baseText : null)
       || templateText
       || interactiveText
-      || [...new Set(recursiveText)].join('\n')
+      || (buttonTexts.length ? `${recursiveText.join('\n')}\n${buttonTexts.join('\n')}`.trim() : [...new Set(recursiveText)].join('\n'))
       || null
     const prefix = String(rule.prefix || '').trim()
     const suffix = String(rule.suffix || '').trim()
@@ -669,4 +712,11 @@ function handleMessage(m) {
   }
 }
 // exported for tests
-export const _ingest = { chats: ingestChats, contacts: ingestContacts, messages: ingestMessages }
+export const _ingest = {
+  chats: ingestChats,
+  contacts: ingestContacts,
+  messages: ingestMessages,
+  textOf,
+  extractVisibleText,
+  unwrapNestedMessage
+}
