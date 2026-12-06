@@ -80,8 +80,8 @@
           <h2>Forwarding rules</h2>
           <form id="ruleForm">
             <div class="field"><label>Name</label><input id="ruleName" required></div>
-            <div class="field"><label>Source chats</label><input id="ruleSources" list="chatOptions" required><datalist id="chatOptions"></datalist></div>
-            <div class="field"><label>Destination chat</label><input id="ruleDestination" list="chatOptions" required></div>
+            <div class="field"><label>Source chats</label><input id="ruleSources" list="sourceChatOptions" required placeholder="Choose group or contact"><datalist id="sourceChatOptions"></datalist></div>
+            <div class="field"><label>Destination chat</label><input id="ruleDestination" list="destinationChatOptions" required placeholder="Choose destination group or contact"><datalist id="destinationChatOptions"></datalist></div>
             <div class="actions"><button type="submit">Add rule</button></div>
           </form>
           <table><thead><tr><th>Name</th><th>Enabled</th><th>Destination</th><th></th></tr></thead><tbody id="rules"></tbody></table>
@@ -112,7 +112,8 @@
         const chatOptions = [...chats.groups, ...chats.contacts]
           .filter((chat, index, all) => chat?.jid && all.findIndex(c => c.jid === chat.jid) === index)
           .map(chat => `<option value="${escapeHtml(chat.jid)}">${escapeHtml(chat.name || chat.jid)}</option>`).join('');
-        document.getElementById('chatOptions').innerHTML = chatOptions;
+        document.getElementById('sourceChatOptions').innerHTML = chatOptions;
+        document.getElementById('destinationChatOptions').innerHTML = chatOptions;
         document.getElementById('accountSelect').innerHTML = accountData.accounts.map(account => `<option value="${escapeHtml(account.id)}" ${account.active ? 'selected' : ''}>${escapeHtml(account.name)} · ${escapeHtml(account.status || 'starting')}</option>`).join('');
       } catch (e) { if (e.message === 'unauthorized') lock(); else alert(e.message); }
     }

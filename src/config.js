@@ -12,7 +12,6 @@ export const config = {
   dashboardOrigins: (process.env.DASHBOARD_ORIGIN || '')
     .split(',').map(s => s.trim()).filter(Boolean),
   dataDir: path.resolve(process.env.DATA_DIR || './data'),
-  authDbPath: path.resolve(process.env.AUTH_DB_PATH || process.env.DATA_DIR || './data', 'auth.db'),
   deviceName: (process.env.DEVICE_NAME || 'HR Stream').trim().slice(0, 50),
   logLevel: process.env.LOG_LEVEL || 'warn',
 

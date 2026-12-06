@@ -5,7 +5,6 @@ import pino from 'pino'
 import QRCode from 'qrcode'
 import makeWASocket, {
   Browsers, DisconnectReason, fetchLatestBaileysVersion, useMultiFileAuthState,
-  useSqliteAuthState, migrateAuthState,
   getContentType, normalizeMessageContent, jidNormalizedUser, isJidGroup, isJidStatusBroadcast
 } from 'baileys'
 import { config } from './config.js'
@@ -52,24 +51,14 @@ export async function start(accountId = getActiveAccountId(), accountName = 'Wha
   activeAccountId = accountId
   setActiveAccountId(accountId)
 
-  fs.mkdirSync(AUTH_DIR(), { recursive: true })
-  const authDbPath = accountId === 'default'
-    ? config.authDbPath
-    : path.join(config.dataDir, 'accounts', accountId, 'auth.db')
-  fs.mkdirSync(path.dirname(authDbPath), { recursive: true })
-  const sqliteAuth = await useSqliteAuthState({ dbPath: authDbPath })
+  const authDir = accountId === 'default'
+    ? AUTH_DIR()
+    : path.join(config.dataDir, 'accounts', accountId, 'auth')
+  fs.mkdirSync(authDir, { recursive: true })
+  const authState = await useMultiFileAuthState(authDir)
 
-  if (accountId === 'default' && fs.existsSync(path.join(AUTH_DIR(), 'creds.json'))) {
-    const legacyAuth = await useMultiFileAuthState(AUTH_DIR())
-    try {
-      await migrateAuthState({ from: legacyAuth.state, to: sqliteAuth.state, logger })
-    } finally {
-      legacyAuth.close?.()
-    }
-  }
-
-  closeAuth = sqliteAuth.close
-  const { state, saveCreds } = sqliteAuth
+  closeAuth = authState.close
+  const { state, saveCreds } = authState
   upsertAccount({ id: accountId, name: accountName, status: 'starting', updatedAt: Date.now() })
   let version
   try { ({ version } = await fetchLatestBaileysVersion()) } catch { /* use built-in */ }
@@ -186,7 +175,6 @@ export async function logout(accountId = getActiveAccountId()) {
   try { closeAuth?.() } catch {}
   closeAuth = null
   if (accountId === 'default') {
-    for (const suffix of ['', '-shm', '-wal']) fs.rmSync(`${config.authDbPath}${suffix}`, { force: true })
     wipeAuth()
   } else {
     fs.rmSync(path.join(config.dataDir, 'accounts', accountId), { recursive: true, force: true })
@@ -264,7 +252,7 @@ function handleMessage(m) {
   if (!ctype || SKIP_TYPES.has(ctype)) return
 
   const isGroup = !!isJidGroup(key.remoteJid)
-  const chats = chatCandidates(key)
+  const chats = [...new Set(chatCandidates(key))]
   const chatName = isGroup ? (groupNames[key.remoteJid] || null) : (m.pushName || null)
   rememberChat(chats[chats.length - 1] || key.remoteJid, chatName, isGroup)
 
@@ -272,7 +260,10 @@ function handleMessage(m) {
   for (const rule of rules) {
     const dest = rule.destination
     if (chats.includes(dest)) continue                      // loop guard: message is in the destination chat
-    if (!rule.sources.some(s => chats.includes(s))) continue
+    if (!rule.sources.some(source => {
+      const normalizedSource = toJid(source)
+      return normalizedSource && (chats.includes(normalizedSource) || chats.includes(source) || key.remoteJid === normalizedSource)
+    })) continue
     if (rule.textOnly && !['conversation', 'extendedTextMessage'].includes(ctype)) continue
 
     const sender = m.pushName || (key.participantAlt || key.participant || key.remoteJidAlt || key.remoteJid).split('@')[0]
