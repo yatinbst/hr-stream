@@ -70,7 +70,7 @@ export async function start(accountId = getActiveAccountId(), accountName = 'Wha
     logger,
     browser: Browsers.baileys(config.deviceName),
     markOnlineOnConnect: false,     // don't look "always online"
-    syncFullHistory: false,
+    syncFullHistory: true,
     generateHighQualityLinkPreview: false
   })
 
@@ -113,8 +113,12 @@ export async function start(accountId = getActiveAccountId(), accountName = 'Wha
     for (const chat of chats || []) {
       if (!chat?.id) continue
       chatNames[chat.id] = chat.name || chat.subject || chat.notify || chatNames[chat.id] || chat.id
-      if (!isJidGroup(chat.id) && !chatNames[chat.id]) contactNames[chat.id] = chat.id
-      rememberChat(chat.id, chatNames[chat.id], isJidGroup(chat.id))
+      if (!isJidGroup(chat.id)) {
+        contactNames[chat.id] = chatNames[chat.id]
+        rememberChat(chat.id, chatNames[chat.id], false)
+      } else {
+        rememberChat(chat.id, chatNames[chat.id], true)
+      }
     }
   }
   sock.ev.on('chats.set', ({ chats }) => ingestChats(chats))
@@ -130,12 +134,18 @@ export async function start(accountId = getActiveAccountId(), accountName = 'Wha
   })
   sock.ev.on('contacts.upsert', contacts => {
     for (const contact of contacts) {
-      if (contact.id) contactNames[contact.id] = contact.notify || contact.name || contactNames[contact.id] || contact.id
+      if (contact.id) {
+        contactNames[contact.id] = contact.notify || contact.name || contactNames[contact.id] || contact.id
+        rememberChat(contact.id, contactNames[contact.id], false)
+      }
     }
   })
   sock.ev.on('contacts.update', contacts => {
     for (const contact of contacts) {
-      if (contact.id) contactNames[contact.id] = contact.notify || contact.name || contactNames[contact.id] || contact.id
+      if (contact.id) {
+        contactNames[contact.id] = contact.notify || contact.name || contactNames[contact.id] || contact.id
+        rememberChat(contact.id, contactNames[contact.id], false)
+      }
     }
   })
 
@@ -147,6 +157,26 @@ export async function start(accountId = getActiveAccountId(), accountName = 'Wha
   })
 }
 
+async function refreshContacts() {
+  if (!sock || status !== 'open') return
+  try {
+    const chats = await sock.getChats?.()
+    if (Array.isArray(chats)) {
+      for (const chat of chats) {
+        if (!chat?.id) continue
+        const name = chat.name || chat.subject || chat.notify || chatNames[chat.id] || chat.id
+        if (isJidGroup(chat.id)) {
+          groupNames[chat.id] = name
+        } else {
+          contactNames[chat.id] = name
+          chatNames[chat.id] = name
+          rememberChat(chat.id, name, false)
+        }
+      }
+    }
+  } catch (e) { logger.warn(e, 'could not refresh chats') }
+}
+
 async function refreshGroups() {
   try {
     const all = await sock.groupFetchAllParticipating()
@@ -155,7 +185,9 @@ async function refreshGroups() {
 }
 
 export async function listChats(search = '', limit = 5000) {
-  if (status === 'open') await refreshGroups()
+  if (status === 'open') {
+    await Promise.all([refreshGroups(), refreshContacts()])
+  }
   const groups = Object.entries(groupNames).map(([jid, name]) => ({ jid, name, isGroup: true }))
   const seenContacts = getSeenChats().filter(chat => !chat.isGroup)
   const contacts = seenContacts.map(chat => ({
