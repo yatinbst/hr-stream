@@ -289,6 +289,16 @@ export function createAccount(name) {
   return { id, name: cleanName }
 }
 
+export async function restartSession() {
+  try { await sock?.end?.(true) } catch {}
+  try { closeAuth?.() } catch {}
+  closeAuth = null
+  sock = null
+  status = 'starting'
+  qrDataUrl = null
+  await start(getActiveAccountId(), 'WhatsApp')
+}
+
 export async function switchAccount(accountId) {
   const account = getAccounts().find(item => item.id === accountId)
   if (!account) throw new Error('Account not found')

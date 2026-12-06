@@ -9,7 +9,7 @@ import rateLimit from 'express-rate-limit'
 import { config } from './config.js'
 import { getRules, addRule, updateRule, deleteRule, getLogs } from './store.js'
 import { limiterStats } from './limiter.js'
-import { getStatus, getQr, listChats, logout, requestPairingCode, toJid, listAccounts, createAccount, switchAccount, getActiveAccountIdValue, modifyChat } from './whatsapp.js'
+import { getStatus, getQr, listChats, logout, requestPairingCode, toJid, listAccounts, createAccount, switchAccount, getActiveAccountIdValue, modifyChat, restartSession } from './whatsapp.js'
 
 const keyBuf = () => crypto.createHash('sha256').update(config.apiKey).digest()
 
@@ -50,7 +50,7 @@ export function createServer() {
   app.set('trust proxy', 1)  // Railway/Koyeb sit behind one proxy
   app.disable('x-powered-by')
   app.use(helmet({ contentSecurityPolicy: false }))
-  app.use(express.json({ limit: '20kb' }))
+  app.use(express.json({ limit: '10mb' }))
 
   app.get('/health', (_req, res) => {
     let durable = false
@@ -89,6 +89,36 @@ export function createServer() {
 
   const publicDir = path.join(path.dirname(fileURLToPath(import.meta.url)), 'public')
   app.get(['/', '/dashboard'], (_req, res) => res.sendFile(path.join(publicDir, 'index.html')))
+
+  const sessionAuthDir = path.join(config.dataDir, 'auth')
+  app.get('/session/export', requireKey, (_req, res) => {
+    try {
+      if (!fs.existsSync(sessionAuthDir)) return res.json({ files: {} })
+      const files = {}
+      for (const name of fs.readdirSync(sessionAuthDir)) {
+        const filePath = path.join(sessionAuthDir, name)
+        if (fs.statSync(filePath).isFile()) files[name] = fs.readFileSync(filePath).toString('base64')
+      }
+      res.json({ files })
+    } catch (e) { res.status(500).json({ error: 'session export failed' }) }
+  })
+  app.post('/session/import', requireKey, (req, res) => {
+    try {
+      const files = req.body?.files
+      if (!files || typeof files !== 'object' || Array.isArray(files)) {
+        return res.status(400).json({ error: 'files object is required' })
+      }
+      fs.mkdirSync(sessionAuthDir, { recursive: true })
+      for (const [name, encoded] of Object.entries(files)) {
+        if (!/^[A-Za-z0-9._-]+$/.test(name) || typeof encoded !== 'string') {
+          return res.status(400).json({ error: 'invalid session file' })
+        }
+        fs.writeFileSync(path.join(sessionAuthDir, name), Buffer.from(encoded, 'base64'))
+      }
+      setImmediate(() => restartSession().catch(() => {}))
+      res.json({ imported: true })
+    } catch (e) { res.status(500).json({ error: 'session import failed' }) }
+  })
 
   const api = express.Router()
   api.use(cors({ origin: config.dashboardOrigins, methods: ['GET', 'POST', 'PATCH', 'DELETE'], allowedHeaders: ['Authorization', 'Content-Type'], maxAge: 600 }))
