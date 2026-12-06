@@ -48,7 +48,7 @@ export function createServer() {
   const app = express()
   app.set('trust proxy', 1)  // Railway/Koyeb sit behind one proxy
   app.disable('x-powered-by')
-  app.use(helmet())
+  app.use(helmet({ contentSecurityPolicy: false }))
   app.use(express.json({ limit: '20kb' }))
 
   app.get('/health', (_req, res) => res.json({ ok: true }))

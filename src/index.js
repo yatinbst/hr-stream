@@ -5,8 +5,8 @@ import { start } from './whatsapp.js'
 
 validateConfig()
 loadStore()
-createServer().listen(config.port, () => console.log(`API listening on :${config.port}`))
-start().catch(e => { console.error('WhatsApp start failed:', e); process.exit(1) })
+createServer().listen(config.port, '0.0.0.0', () => console.log(`API listening on :${config.port}`))
+start().catch(e => { console.error('WhatsApp start failed:', e) })
 
 for (const sig of ['SIGTERM', 'SIGINT']) {
   process.on(sig, () => { try { flushStore() } finally { process.exit(0) } })
