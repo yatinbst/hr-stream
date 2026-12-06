@@ -13,7 +13,11 @@ if (config.dataDir === '/data') {
 }
 if (config.turso.url) console.log('Remote SQLite backup (Turso) enabled for the login session')
 createServer().listen(config.port, '0.0.0.0', () => console.log(`API listening on :${config.port}`))
-start().catch(e => { console.error('WhatsApp start failed:', e) })
+const boot = () => start().catch(e => {
+  console.error('WhatsApp start failed, retrying in 10s:', e)
+  setTimeout(boot, 10_000)
+})
+boot()
 
 // On redeploy the platform sends SIGTERM: write everything to disk (and Turso) before exiting.
 let stopping = false

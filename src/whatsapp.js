@@ -28,6 +28,7 @@ let retry = 0
 let groupNames = {}
 let generation = 0                 // bumped on every (re)start so events from an old socket are ignored
 let lastGroupRefresh = 0
+let lastError = null
 let seenChatsImported = false
 let activeAccountId = getActiveAccountId()
 let closeAuth = null
@@ -44,7 +45,8 @@ export function getStatus() {
   return {
     status,
     me: sock?.user ? { id: sock.user.id, name: sock.user.name || null } : null,
-    hasQr: !!qrDataUrl
+    hasQr: !!qrDataUrl,
+    lastError
   }
 }
 export const getQr = () => qrDataUrl
@@ -216,13 +218,14 @@ export async function start(accountId = getActiveAccountId(), accountName) {
       qrDataUrl = await QRCode.toDataURL(qr, { margin: 1, width: 320 })
     }
     if (connection === 'open') {
-      status = 'open'; qrDataUrl = null; retry = 0
+      status = 'open'; qrDataUrl = null; retry = 0; lastError = null
       upsertAccount({ id: accountId, name: label, status: 'open', phone: mySock.user?.id?.split(':')[0] || null, updatedAt: Date.now() })
       addLog({ type: 'system', message: `Connected as ${mySock.user?.id}` })
       refreshGroups()
     }
     if (connection === 'close') {
       const code = lastDisconnect?.error?.output?.statusCode
+      lastError = `closed: ${code ?? ''} ${lastDisconnect?.error?.message || ''}`.trim()
       if (code === DisconnectReason.loggedOut) {
         // WhatsApp really removed this device -> forget the dead login so a fresh QR can be scanned
         status = 'logged_out'

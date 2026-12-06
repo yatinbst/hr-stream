@@ -28,6 +28,7 @@
     .dot.open { background:var(--success); box-shadow:0 0 0 4px #e7f4ef; }
     .dot.qr { background:#c78b22; box-shadow:0 0 0 4px #fbf3df; }
     .muted { color:var(--muted); }
+    #qr[hidden] { display:none; }
     #qr { width:240px; max-width:100%; display:block; margin:18px auto; border:1px solid var(--line); border-radius:8px; padding:8px; background:#fff; }
     .actions { display:flex; gap:8px; flex-wrap:wrap; }
     table { width:100%; border-collapse:collapse; }
@@ -142,7 +143,7 @@
     async function refresh() {
       try {
         const [status, qr, rules, logs, chats, accountData] = await Promise.all([api('/status'), api('/qr'), api('/rules'), api('/logs?limit=100'), api('/chats'), api('/accounts')]);
-        document.getElementById('status').textContent = status.status;
+        lastStatus = status.status; document.getElementById('status').textContent = status.status + (status.lastError ? ' (' + status.lastError + ')' : '');
         document.getElementById('dot').className = 'dot ' + status.status;
         document.getElementById('account').textContent = status.me ? status.me.name || status.me.id : '';
         const img = document.getElementById('qr'); img.hidden = !qr.qr; if (qr.qr) img.src = qr.qr;
@@ -255,6 +256,20 @@
     document.getElementById('loadOlder').addEventListener('click', loadOlder);
     document.getElementById('reloadMsgs').addEventListener('click', () => currentChat && openChat(currentChat.jid));
 
+
+    // QR codes rotate every ~20s and appear a few seconds after boot -> poll status/QR until connected
+    let lastStatus = '';
+    setInterval(async () => {
+      if (!key || app.style.display === 'none' || lastStatus === 'open') return;
+      try {
+        const [st, qr] = await Promise.all([api('/status'), api('/qr')]);
+        lastStatus = st.status;
+        document.getElementById('status').textContent = st.status + (st.lastError ? ' (' + st.lastError + ')' : '');
+        document.getElementById('dot').className = 'dot ' + st.status;
+        const img = document.getElementById('qr'); img.hidden = !qr.qr; if (qr.qr) img.src = qr.qr;
+        if (st.status === 'open') refresh();
+      } catch {}
+    }, 3000);
     function unlock() { login.style.display='none'; app.style.display='block'; refresh(); }
     function lock() { sessionStorage.removeItem('wa_api_key'); key=''; app.style.display='none'; login.style.display='block'; }
 
