@@ -246,26 +246,15 @@ export async function start(accountId = getActiveAccountId(), accountName) {
         logger.warn('connection replaced by another instance, retrying in 15s')
         reconnect(15_000)
       } else if (code === 428) {
+        // 428 is a transient server/socket termination, not evidence of logout.
+        // Never wipe auth here: it can destroy an otherwise valid linked session.
         terminatedCount++
-        if (!qrRecoveryAttempts.has(accountId)) {
-          // Partial auth or stale registration can repeatedly return 428. Wipe once and re-pair.
-          qrRecoveryAttempts.add(accountId)
-          status = 'logged_out'; qrDataUrl = null; lastError = null
-          addLog({ type: 'system', message: 'WhatsApp session invalid. Clearing stale login for a fresh QR.' })
-          wipeAuthState(accountId)
-          try { fs.rmSync(legacyAuthDir(accountId), { recursive: true, force: true }) } catch {}
-          setTimeout(() => {
-            if (!alive()) return
-            start(accountId, label).catch(e => logger.error(e, 'QR recovery restart failed'))
-          }, 2000)
-        } else {
-          // Keep unregistered sessions alive long enough to receive and show a QR.
-          const delay = state.creds.registered
-            ? Math.min(60_000, 15_000 * 2 ** Math.min(retry++, 2))
-            : Math.min(30_000, 10_000 * 2 ** Math.min(retry++, 1))
-          logger.warn({ code, registered: state.creds.registered, terminatedCount }, `connection terminated, reconnecting in ${delay}ms`)
-          reconnect(delay)
-        }
+        status = 'reconnecting'
+        const delay = state.creds.registered
+          ? Math.min(60_000, 15_000 * 2 ** Math.min(retry++, 2))
+          : Math.min(30_000, 10_000 * 2 ** Math.min(retry++, 1))
+        logger.warn({ code, registered: state.creds.registered, terminatedCount }, `connection terminated, reconnecting in ${delay}ms`)
+        reconnect(delay)
       } else {
         const delay = Math.min(60_000, 2000 * 2 ** retry++)
         logger.warn({ code }, `connection closed, retrying in ${delay}ms`)
