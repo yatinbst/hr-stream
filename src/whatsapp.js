@@ -122,6 +122,8 @@ function ingestContacts(contacts) {
     const pnJid = c.phoneNumber || (isPnUser(jid) ? jid : null)
     if (lid && pnJid) { rememberMapping(lid, pnJid); links.push({ lid, pn: pnJid }) }
     rows.push({ jid, lid, pnJid, savedName: c.name, pushName: c.notify, verifiedName: c.verifiedName })
+    const displayName = c.name || c.verifiedName || c.notify
+    if (displayName) upsertChats([{ jid, lid, pnJid, name: displayName, isGroup: false }])
   }
   upsertContacts(rows)
   linkAliases(links)
@@ -149,7 +151,8 @@ function ingestMessages(messages) {
     })
     const prev = chatRows.get(jid)
     chatRows.set(jid, {
-      jid, isGroup, lastTs: Math.max(prev?.lastTs || 0, ts) || null,
+      jid, isGroup, name: isGroup ? null : (m.pushName || prev?.name || null),
+      lastTs: Math.max(prev?.lastTs || 0, ts) || null,
       lid: isLidUser(jid) ? jid : (pnToLid.get(jid) || null),
       pnJid: isPnUser(jid) ? jid : (lidToPn.get(jid) || (isPnUser(key.remoteJidAlt) ? key.remoteJidAlt : null))
     })
