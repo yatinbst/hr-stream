@@ -4,28 +4,37 @@ import crypto from 'node:crypto'
 import pino from 'pino'
 import QRCode from 'qrcode'
 import makeWASocket, {
-  Browsers, DisconnectReason, fetchLatestBaileysVersion, useMultiFileAuthState,
-  getContentType, normalizeMessageContent, jidNormalizedUser, isJidGroup, isJidStatusBroadcast
+  Browsers, DisconnectReason, fetchLatestBaileysVersion,
+  getContentType, normalizeMessageContent, jidNormalizedUser, isJidGroup, isJidStatusBroadcast,
+  isJidBroadcast, isJidNewsletter, isLidUser, isPnUser, toNumber
 } from 'baileys'
 import { config } from './config.js'
-import { getRules, getSeenChats, rememberChat, addLog, getAccounts, getActiveAccountId, upsertAccount, setActiveAccountId, removeAccount } from './store.js'
+import { getRules, getSeenChats, addLog, getAccounts, getActiveAccountId, upsertAccount, setActiveAccountId, removeAccount } from './store.js'
 import { enqueue } from './limiter.js'
-import { initDatabase, restoreAuthDirectory, syncAuthDirectory, upsertChat, upsertBusinessProfile, listDatabaseChats } from './database.js'
+import {
+  initDatabase, upsertChats, upsertContacts, upsertBusinessProfile, insertMessages, listDatabaseChats,
+  listMessages, oldestMessage as dbOldestMessage, newestMessage as dbNewestMessage, messageCount, linkAliases
+} from './database.js'
+import { useDbAuthState, wipeAuthState } from './authState.js'
 
 const logger = pino({ level: config.logLevel })
 const AUTH_DIR = () => path.join(config.dataDir, 'auth')
+const legacyAuthDir = accountId => accountId === 'default' ? AUTH_DIR() : path.join(config.dataDir, 'accounts', accountId, 'auth')
 
 let sock = null
 let status = 'starting'            // starting | qr | open | reconnecting | logged_out
 let qrDataUrl = null
 let retry = 0
 let groupNames = {}
-let chatNames = {}
-let contactNames = {}
+let generation = 0                 // bumped on every (re)start so events from an old socket are ignored
+let lastGroupRefresh = 0
+let seenChatsImported = false
 let activeAccountId = getActiveAccountId()
 let closeAuth = null
 const seenIds = new Set()
 const lastMessages = new Map()          // de-dupe message ids
+const lidToPn = new Map()               // @lid <-> phone jid pairs learnt from WhatsApp
+const pnToLid = new Map()
 const SKIP_TYPES = new Set([
   'protocolMessage', 'reactionMessage', 'senderKeyDistributionMessage',
   'pollUpdateMessage', 'messageContextInfo', 'keepInAppMessage', 'encReactionMessage'
@@ -49,204 +58,261 @@ export function toJid(input) {
   return null
 }
 
-export async function start(accountId = getActiveAccountId(), accountName = 'WhatsApp') {
+const num = v => {
+  if (v === null || v === undefined) return 0
+  if (typeof v === 'number') return v
+  try { return toNumber(v) } catch { return Number(v) || 0 }
+}
+
+const skipJid = jid => !jid || isJidStatusBroadcast(jid) || isJidBroadcast(jid) || isJidNewsletter(jid)
+
+function rememberMapping(lid, pn) {
+  if (!lid || !pn) return
+  lidToPn.set(lid, pn); pnToLid.set(pn, lid)
+}
+
+function textOf(content, type) {
+  const c = content?.[type]
+  switch (type) {
+    case 'conversation': return content.conversation
+    case 'extendedTextMessage': return c?.text || null
+    case 'imageMessage': return c?.caption ? `📷 ${c.caption}` : '📷 Photo'
+    case 'videoMessage': return c?.caption ? `🎥 ${c.caption}` : '🎥 Video'
+    case 'audioMessage': return c?.ptt ? '🎤 Voice message' : '🎵 Audio'
+    case 'documentMessage': return `📄 ${c?.fileName || c?.caption || 'Document'}`
+    case 'stickerMessage': return 'Sticker'
+    case 'contactMessage': return `👤 ${c?.displayName || 'Contact'}`
+    case 'contactsArrayMessage': return '👤 Contacts'
+    case 'locationMessage': case 'liveLocationMessage': return '📍 Location'
+    case 'pollCreationMessage': case 'pollCreationMessageV2': case 'pollCreationMessageV3': return `📊 ${c?.name || 'Poll'}`
+    default: return `[${String(type).replace(/Message$/, '')}]`
+  }
+}
+
+// ---------- ingest: chats / contacts / messages -> SQLite ----------
+function ingestChats(chats) {
+  const rows = []
+  const links = []
+  for (const c of chats || []) {
+    const jid = c?.id
+    if (skipJid(jid)) continue
+    const lid = c.lidJid || (isLidUser(jid) ? jid : null)
+    const pnJid = c.pnJid || (isPnUser(jid) ? jid : null)
+    if (lid && pnJid) { rememberMapping(lid, pnJid); links.push({ lid, pn: pnJid }) }
+    rows.push({
+      jid, name: c.name || c.displayName || c.subject || null, isGroup: !!isJidGroup(jid), lid, pnJid,
+      lastTs: num(c.conversationTimestamp) || num(c.lastMessageRecvTimestamp) || null,
+      unread: c.unreadCount ?? null
+    })
+  }
+  upsertChats(rows)
+  linkAliases(links)
+}
+
+function ingestContacts(contacts) {
+  const rows = []
+  const links = []
+  for (const c of contacts || []) {
+    const jid = c?.id
+    if (skipJid(jid) || isJidGroup(jid)) continue
+    const lid = c.lid || (isLidUser(jid) ? jid : null)
+    const pnJid = c.phoneNumber || (isPnUser(jid) ? jid : null)
+    if (lid && pnJid) { rememberMapping(lid, pnJid); links.push({ lid, pn: pnJid }) }
+    rows.push({ jid, lid, pnJid, savedName: c.name, pushName: c.notify, verifiedName: c.verifiedName })
+  }
+  upsertContacts(rows)
+  linkAliases(links)
+}
+
+function ingestMessages(messages) {
+  const msgs = []
+  const chatRows = new Map()
+  const contactRows = []
+  const links = []
+  for (const m of messages || []) {
+    const key = m?.key
+    const jid = key?.remoteJid
+    if (skipJid(jid) || !key.id || !m.message) continue
+    const content = normalizeMessageContent(m.message)
+    const type = content ? getContentType(content) : null
+    if (!type || SKIP_TYPES.has(type)) continue
+    const ts = num(m.messageTimestamp)
+    const isGroup = !!isJidGroup(jid)
+    if (isLidUser(jid) && isPnUser(key.remoteJidAlt)) { rememberMapping(jid, key.remoteJidAlt); links.push({ lid: jid, pn: key.remoteJidAlt }) }
+    msgs.push({
+      jid, id: key.id, fromMe: !!key.fromMe, ts, type, text: textOf(content, type),
+      participant: isGroup ? (key.participantAlt || key.participant || m.participant || null) : null,
+      pushName: key.fromMe ? null : (m.pushName || null)
+    })
+    const prev = chatRows.get(jid)
+    chatRows.set(jid, {
+      jid, isGroup, lastTs: Math.max(prev?.lastTs || 0, ts) || null,
+      lid: isLidUser(jid) ? jid : (pnToLid.get(jid) || null),
+      pnJid: isPnUser(jid) ? jid : (lidToPn.get(jid) || (isPnUser(key.remoteJidAlt) ? key.remoteJidAlt : null))
+    })
+    if (!isGroup && !key.fromMe && m.pushName) contactRows.push({ jid, pushName: m.pushName, lid: isLidUser(jid) ? jid : null, pnJid: isPnUser(jid) ? jid : null })
+  }
+  upsertChats([...chatRows.values()])
+  upsertContacts(contactRows)
+  linkAliases(links)
+  insertMessages(msgs)
+  return msgs.length
+}
+
+export async function start(accountId = getActiveAccountId(), accountName) {
+  const gen = ++generation
   activeAccountId = accountId
   setActiveAccountId(accountId)
+  const alive = () => gen === generation
+  const known = getAccounts().find(a => a.id === accountId)
+  const label = accountName || known?.name || 'WhatsApp'
 
-  const authDir = accountId === 'default'
-    ? AUTH_DIR()
-    : path.join(config.dataDir, 'accounts', accountId, 'auth')
-  fs.mkdirSync(authDir, { recursive: true })
   await initDatabase()
-  restoreAuthDirectory(accountId, authDir)
-  const authState = await useMultiFileAuthState(authDir)
+  if (!seenChatsImported) {                      // chats remembered by older versions (store.json)
+    seenChatsImported = true
+    upsertChats(getSeenChats().filter(c => c?.jid && !skipJid(c.jid)).map(c => ({ jid: c.jid, name: c.name, isGroup: !!c.isGroup })))
+  }
+  const authState = await useDbAuthState(accountId, legacyAuthDir(accountId))
+  if (!alive()) return                           // a newer start() took over while we were loading
 
   closeAuth = authState.close
   const { state, saveCreds } = authState
-  upsertAccount({ id: accountId, name: accountName, status: 'starting', updatedAt: Date.now() })
+  upsertAccount({ id: accountId, name: label, status: 'starting', updatedAt: Date.now() })
   let version
   try { ({ version } = await fetchLatestBaileysVersion()) } catch { /* use built-in */ }
+  if (!alive()) return
 
   sock = makeWASocket({
     ...(version ? { version } : {}),
     auth: state,
     logger,
-    browser: Browsers.baileys(config.deviceName),
+    // A desktop-style registration is what makes WhatsApp send the FULL chat list + history
+    // (incl. people who are not saved contacts). Only matters while pairing a new device.
+    browser: config.fullHistory ? Browsers.macOS('Desktop') : Browsers.baileys(config.deviceName),
     markOnlineOnConnect: false,     // don't look "always online"
     syncFullHistory: true,
     generateHighQualityLinkPreview: false
   })
+  const mySock = sock
 
-  sock.ev.on('creds.update', async () => {
-    await saveCreds()
-    syncAuthDirectory(accountId, authDir)
+  const reconnect = delay => {
+    status = 'reconnecting'
+    upsertAccount({ id: accountId, name: label, status: 'reconnecting', updatedAt: Date.now() })
+    setTimeout(() => {
+      if (!alive()) return
+      start(accountId, label).catch(e => { logger.error(e, 'restart failed'); reconnect(Math.min(60_000, delay * 2)) })
+    }, delay)
+  }
+
+  mySock.ev.on('creds.update', async () => {
+    try { await saveCreds() } catch (e) { logger.error(e, 'saving credentials failed') }
   })
 
-  sock.ev.on('connection.update', async ({ connection, lastDisconnect, qr }) => {
+  mySock.ev.on('connection.update', async ({ connection, lastDisconnect, qr }) => {
+    if (!alive()) return
     if (qr) {
       status = 'qr'
-      upsertAccount({ id: activeAccountId, name: accountName, status: 'qr', updatedAt: Date.now() })
+      upsertAccount({ id: accountId, name: label, status: 'qr', updatedAt: Date.now() })
       qrDataUrl = await QRCode.toDataURL(qr, { margin: 1, width: 320 })
     }
     if (connection === 'open') {
       status = 'open'; qrDataUrl = null; retry = 0
-      upsertAccount({ id: activeAccountId, name: accountName, status: 'open', phone: sock.user?.id?.split(':')[0] || null, updatedAt: Date.now() })
-      addLog({ type: 'system', message: `Connected as ${sock.user?.id}` })
+      upsertAccount({ id: accountId, name: label, status: 'open', phone: mySock.user?.id?.split(':')[0] || null, updatedAt: Date.now() })
+      addLog({ type: 'system', message: `Connected as ${mySock.user?.id}` })
       refreshGroups()
-      refreshContacts()
     }
     if (connection === 'close') {
       const code = lastDisconnect?.error?.output?.statusCode
       if (code === DisconnectReason.loggedOut) {
+        // WhatsApp really removed this device -> forget the dead login so a fresh QR can be scanned
         status = 'logged_out'
         addLog({ type: 'system', message: 'Logged out from phone. Scan a new QR.' })
-        wipeAuth()
-        setTimeout(start, 2000)
+        wipeAuthState(accountId)
+        try { fs.rmSync(legacyAuthDir(accountId), { recursive: true, force: true }) } catch {}
+        setTimeout(() => { if (alive()) start(accountId, label).catch(e => logger.error(e, 'restart failed')) }, 2000)
+      } else if (code === DisconnectReason.restartRequired) {
+        reconnect(500)                                   // normal right after scanning the QR
+      } else if (code === DisconnectReason.connectionReplaced) {
+        // same login is live somewhere else (e.g. the previous container during a rolling redeploy)
+        logger.warn('connection replaced by another instance, retrying in 15s')
+        reconnect(15_000)
       } else {
-        status = 'reconnecting'
-        upsertAccount({ id: activeAccountId, name: accountName, status: 'reconnecting', updatedAt: Date.now() })
         const delay = Math.min(60_000, 2000 * 2 ** retry++)
         logger.warn({ code }, `connection closed, retrying in ${delay}ms`)
-        setTimeout(start, delay)
+        reconnect(delay)
       }
     }
   })
 
-  sock.ev.on('groups.update', updates => {
-    for (const g of updates) if (g.id && g.subject) groupNames[g.id] = g.subject
+  mySock.ev.on('groups.update', updates => {
+    if (!alive()) return
+    for (const g of updates) if (g.id && g.subject) { groupNames[g.id] = g.subject; upsertChats([{ jid: g.id, name: g.subject, isGroup: true }]) }
   })
 
-  const ingestChats = chats => {
-    for (const chat of chats || []) {
-      if (!chat?.id) continue
-      chatNames[chat.id] = chat.name || chat.subject || chat.notify || chatNames[chat.id] || chat.id
-      if (!isJidGroup(chat.id)) {
-        contactNames[chat.id] = chatNames[chat.id]
-        rememberChat(chat.id, chatNames[chat.id], false)
-        upsertChat({ jid: chat.id, name: chatNames[chat.id], isGroup: false })
-      } else {
-        rememberChat(chat.id, chatNames[chat.id], true)
-        upsertChat({ jid: chat.id, name: chatNames[chat.id], isGroup: true })
-      }
-    }
-  }
-  sock.ev.on('chats.set', ({ chats }) => ingestChats(chats))
-  sock.ev.on('chats.upsert', ingestChats)
-  sock.ev.on('chats.update', ingestChats)
-  sock.ev.on('contacts.set', ({ contacts }) => {
-    for (const contact of contacts || []) {
-      if (contact.id) {
-        contactNames[contact.id] = contact.notify || contact.name || contactNames[contact.id] || contact.id
-        rememberChat(contact.id, contactNames[contact.id], false)
-      }
-    }
-  })
-  sock.ev.on('contacts.upsert', contacts => {
-    for (const contact of contacts) {
-      if (contact.id) {
-        contactNames[contact.id] = contact.notify || contact.name || contactNames[contact.id] || contact.id
-        rememberChat(contact.id, contactNames[contact.id], false)
-      }
-    }
-  })
-  sock.ev.on('contacts.update', contacts => {
-    for (const contact of contacts) {
-      if (contact.id) {
-        contactNames[contact.id] = contact.notify || contact.name || contactNames[contact.id] || contact.id
-        rememberChat(contact.id, contactNames[contact.id], false)
-      }
-    }
+  mySock.ev.on('lid-mapping.update', ({ lid, pn } = {}) => {
+    if (!alive()) return
+    rememberMapping(lid, pn); linkAliases([{ lid, pn }])
   })
 
-  sock.ev.on('messaging-history.set', event => {
-    addLog({ type: 'history', jid: event?.chats?.[0]?.id || null, messages: event?.messages?.length || 0, isLatest: event?.isLatest || false })
+  // Full sync delivered by WhatsApp after pairing (and for on-demand "fetch history" requests)
+  mySock.ev.on('messaging-history.set', ({ chats, contacts, messages, lidPnMappings, isLatest, progress, syncType }) => {
+    if (!alive()) return
+    for (const m of lidPnMappings || []) rememberMapping(m.lid, m.pn)
+    linkAliases(lidPnMappings || [])
+    ingestContacts(contacts)
+    ingestChats(chats)
+    const stored = ingestMessages(messages)
+    addLog({ type: 'history', chats: chats?.length || 0, contacts: contacts?.length || 0, messages: stored, progress: progress ?? null, isLatest: !!isLatest, syncType: syncType ?? null })
   })
+  mySock.ev.on('chats.upsert', chats => { if (alive()) ingestChats(chats) })
+  mySock.ev.on('chats.update', chats => { if (alive()) ingestChats(chats) })
+  mySock.ev.on('contacts.upsert', contacts => { if (alive()) ingestContacts(contacts) })
+  mySock.ev.on('contacts.update', contacts => { if (alive()) ingestContacts(contacts) })
 
-  sock.ev.on('messages.upsert', ({ messages, type }) => {
-    if (type !== 'notify') return // ignore history/appends so nothing old floods out
+  mySock.ev.on('messages.upsert', ({ messages, type }) => {
+    if (!alive()) return
+    try { ingestMessages(messages) } catch (e) { logger.error(e, 'saving messages failed') }   // keep every message (incl. history/appends)
+    if (type !== 'notify') return // only live messages are forwarded, so nothing old floods out
     for (const m of messages) {
       try { handleMessage(m) } catch (e) { logger.error(e, 'handleMessage failed') }
     }
   })
 }
 
-async function refreshContacts() {
+async function refreshGroups(force = false) {
   if (!sock || status !== 'open') return
-  try {
-    const chats = await sock.getChats?.()
-    if (Array.isArray(chats)) {
-      for (const chat of chats) {
-        if (!chat?.id) continue
-        const name = chat.name || chat.subject || chat.notify || chatNames[chat.id] || chat.id
-        if (isJidGroup(chat.id)) {
-          groupNames[chat.id] = name
-        } else {
-          contactNames[chat.id] = name
-          chatNames[chat.id] = name
-          rememberChat(chat.id, name, false)
-          upsertChat({ jid: chat.id, name, isGroup: false })
-          try {
-            const profile = await sock.getBusinessProfile(chat.id)
-            if (profile) {
-              upsertBusinessProfile(chat.id, profile)
-              upsertChat({ jid: chat.id, name, isGroup: false, businessProfile: profile })
-            }
-          } catch {}
-        }
-      }
-    }
-  } catch (e) { logger.warn(e, 'could not refresh chats') }
-}
-
-async function refreshGroups() {
+  if (!force && Date.now() - lastGroupRefresh < 60_000) return
+  lastGroupRefresh = Date.now()
   try {
     const all = await sock.groupFetchAllParticipating()
     groupNames = Object.fromEntries(Object.values(all).map(g => [g.id, g.subject]))
+    upsertChats(Object.values(all).map(g => ({ jid: g.id, name: g.subject, isGroup: true })))
   } catch (e) { logger.warn(e, 'could not fetch groups') }
 }
 
+/** Every chat WhatsApp-style (saved + unsaved numbers + groups, newest first), straight from SQLite. */
 export async function listChats(search = '', limit = 5000) {
-  if (status === 'open') {
-    await Promise.all([refreshGroups(), refreshContacts()])
-  }
-  const groups = Object.entries(groupNames).map(([jid, name]) => ({ jid, name, isGroup: true }))
-  const seenContacts = getSeenChats().filter(chat => !chat.isGroup)
-  const contacts = seenContacts.map(chat => ({
-    jid: chat.jid,
-    name: contactNames[chat.jid] || chat.name || chat.jid,
-    isGroup: false
-  }))
-  for (const jid of Object.keys(chatNames)) {
-    if (!isJidGroup(jid) && !contacts.some(contact => contact.jid === jid)) {
-      contacts.push({ jid, name: chatNames[jid] || jid, isGroup: false })
-    }
-  }
-  for (const jid of Object.keys(contactNames)) {
-    if (!isJidGroup(jid) && !contacts.some(contact => contact.jid === jid)) {
-      contacts.push({ jid, name: contactNames[jid] || jid, isGroup: false })
-    }
-  }
-  const query = String(search || '').trim().toLowerCase()
-  const cached = listDatabaseChats(search, limit)
-  const chats = [...groups, ...contacts, ...cached].filter((chat, index, all) => chat?.jid && all.findIndex(item => item.jid === chat.jid) === index)
-  const filtered = query
-    ? chats.filter(chat => `${chat.name || ''} ${chat.jid || ''}`.toLowerCase().includes(query))
-    : chats
-  return filtered.slice(0, Math.max(1, Number(limit) || 5000))
+  await initDatabase()
+  await refreshGroups()
+  return listDatabaseChats(search, limit)
 }
 
-function wipeAuth() {
-  try { fs.rmSync(AUTH_DIR(), { recursive: true, force: true }) } catch {}
+export function getMessages(jid, before, limit) {
+  const normalized = toJid(jid)
+  if (!normalized) throw new Error('Invalid JID')
+  return { jid: normalized, messages: listMessages(normalized, { before, limit }), total: messageCount(normalized) }
 }
+
 
 export async function modifyChat(jid, action, value) {
   const normalized = toJid(jid)
   if (!normalized) throw new Error('Invalid chat JID')
 
+  const lastMessage = lastMessages.get(normalized) || dbNewestMessage(normalized)
   let modification
   if (action === 'archive') {
-    if (value === true && !lastMessages.get(normalized)) throw new Error('Receive or synchronize one message in this chat before archiving')
-    modification = { archive: value === true, lastMessages: lastMessages.get(normalized) ? [lastMessages.get(normalized)] : [] }
+    if (value === true && !lastMessage) throw new Error('Receive or synchronize one message in this chat before archiving')
+    modification = { archive: value === true, lastMessages: lastMessage ? [lastMessage] : [] }
   }
   else if (action === 'pin') modification = { pin: value === true }
   else if (action === 'mute') {
@@ -255,8 +321,8 @@ export async function modifyChat(jid, action, value) {
     if (value !== null && value !== 'off' && !modification.mute) throw new Error('Mute duration must be eightHours or sevenDays')
   }
   else if (action === 'markRead') {
-    if (!lastMessages.get(normalized)) throw new Error('Receive or synchronize one message in this chat before changing read state')
-    modification = { markRead: value === true, lastMessages: [lastMessages.get(normalized)] }
+    if (!lastMessage) throw new Error('Receive or synchronize one message in this chat before changing read state')
+    modification = { markRead: value === true, lastMessages: [lastMessage] }
   }
   else throw new Error('Unsupported chat action')
 
@@ -267,17 +333,20 @@ export async function modifyChat(jid, action, value) {
 }
 
 export async function logout(accountId = getActiveAccountId()) {
+  generation++                                   // ignore the close events caused by this logout
   try { await sock?.logout() } catch {}
+  try { sock?.end?.(undefined) } catch {}
   try { closeAuth?.() } catch {}
   closeAuth = null
-  if (accountId === 'default') {
-    wipeAuth()
-  } else {
-    fs.rmSync(path.join(config.dataDir, 'accounts', accountId), { recursive: true, force: true })
+  sock = null
+  wipeAuthState(accountId)
+  try { fs.rmSync(legacyAuthDir(accountId), { recursive: true, force: true }) } catch {}
+  if (accountId !== 'default') {
+    try { fs.rmSync(path.join(config.dataDir, 'accounts', accountId), { recursive: true, force: true }) } catch {}
   }
   removeAccount(accountId)
   status = 'logged_out'; qrDataUrl = null
-  setTimeout(() => start(getActiveAccountId()), 1000)
+  setTimeout(() => start(getActiveAccountId()).catch(e => logger.error(e, 'restart failed')), 1000)
 }
 
 export async function requestPairingCode(phone) {
@@ -303,20 +372,27 @@ export async function inspectChat(jid, highResPicture = false) {
   const businessProfile = await sock.getBusinessProfile(normalized).catch(() => null)
   const profilePicture = await sock.profilePictureUrl(normalized, highResPicture ? 'image' : 'preview').catch(() => null)
   const result = { jid: normalized, exists: !!registered?.exists, status: statusResult?.status || null, businessProfile, profilePicture }
-  upsertChat({ jid: normalized, name: contactNames[normalized] || chatNames[normalized] || normalized, isGroup: isJidGroup(normalized), businessProfile, profilePicture })
+  upsertChats([{ jid: normalized, isGroup: !!isJidGroup(normalized), businessProfile, profilePicture, status: result.status }])
   if (businessProfile) upsertBusinessProfile(normalized, businessProfile)
   return result
 }
 
+/**
+ * Ask the phone for older messages of one chat. The anchor is the oldest message we already
+ * have stored (or one passed in by the caller). The reply arrives asynchronously through
+ * `messaging-history.set` and is saved to SQLite - read it with getMessages().
+ */
 export async function fetchChatHistory(jid, quantity = 50, oldestMessage) {
   if (status !== 'open' || !sock) throw new Error('WhatsApp is not connected')
   const normalized = toJid(jid)
   if (!normalized) throw new Error('Invalid JID')
   const count = Math.min(50, Math.max(1, Number(quantity) || 50))
-  if (!oldestMessage?.key || !oldestMessage?.messageTimestamp) throw new Error('Provide the oldest known message key and messageTimestamp')
-  const requestId = await sock.fetchMessageHistory(count, oldestMessage.key, oldestMessage.messageTimestamp)
+  const anchor = oldestMessage?.key && oldestMessage?.messageTimestamp ? oldestMessage : dbOldestMessage(normalized)
+  if (!anchor) throw new Error('No message of this chat is stored yet. Receive/send one message here (or re-link the device for a full history sync) and try again')
+  const seconds = num(anchor.messageTimestamp)
+  const requestId = await sock.fetchMessageHistory(count, anchor.key, seconds < 1e12 ? seconds * 1000 : seconds)   // WhatsApp expects milliseconds
   addLog({ type: 'history-request', jid: normalized, count, requestId })
-  return { jid: normalized, count, requestId, delivery: 'messaging-history.set' }
+  return { jid: normalized, count, requestId, stored: messageCount(normalized), delivery: 'messaging-history.set' }
 }
 
 export async function updateOwnProfile({ status: profileStatus, name, picture, removePicture }) {
@@ -340,22 +416,10 @@ export async function refreshContactsByPhones(phones) {
     if (!result?.exists || !result?.jid) continue
     found++
     const jid = result.jid
-    let name = contactNames[jid] || chatNames[jid] || jid
-    try {
-      const profile = await sock.getBusinessProfile(jid)
-      if (profile) {
-        name = profile.name || profile.category?.name || name
-        upsertBusinessProfile(jid, profile)
-        upsertChat({ jid, name, isGroup: false, phone: String(jid).split('@')[0], businessProfile: profile })
-      } else {
-        upsertChat({ jid, name, isGroup: false, phone: String(jid).split('@')[0] })
-      }
-    } catch {
-      upsertChat({ jid, name, isGroup: false, phone: String(jid).split('@')[0] })
-    }
-    contactNames[jid] = name
-    chatNames[jid] = name
-    rememberChat(jid, name, false)
+    let profile = null
+    try { profile = await sock.getBusinessProfile(jid) } catch {}
+    upsertContacts([{ jid, pnJid: isPnUser(jid) ? jid : null, verifiedName: profile?.name || null }])
+    if (profile) upsertBusinessProfile(jid, profile)
   }
   return { checked: numbers.length, found }
 }
@@ -378,19 +442,21 @@ export function createAccount(name) {
 }
 
 export async function restartSession() {
-  try { await sock?.end?.(true) } catch {}
+  generation++
+  try { await sock?.end?.(undefined) } catch {}
   try { closeAuth?.() } catch {}
   closeAuth = null
   sock = null
   status = 'starting'
   qrDataUrl = null
-  await start(getActiveAccountId(), 'WhatsApp')
+  await start(getActiveAccountId())
 }
 
 export async function switchAccount(accountId) {
   const account = getAccounts().find(item => item.id === accountId)
   if (!account) throw new Error('Account not found')
-  try { await sock?.end?.(true) } catch {}
+  generation++
+  try { await sock?.end?.(undefined) } catch {}
   try { closeAuth?.() } catch {}
   closeAuth = null
   sock = null
@@ -405,7 +471,9 @@ export function getActiveAccountIdValue() {
 }
 
 function chatCandidates(key) {
-  return [key.remoteJid, key.remoteJidAlt].filter(Boolean).map(j => jidNormalizedUser(j))
+  const base = [key.remoteJid, key.remoteJidAlt].filter(Boolean).map(j => jidNormalizedUser(j))
+  const extra = base.map(j => lidToPn.get(j) || pnToLid.get(j)).filter(Boolean)
+  return [...base, ...extra]
 }
 
 function handleMessage(m) {
@@ -430,7 +498,6 @@ function handleMessage(m) {
   const isGroup = !!isJidGroup(key.remoteJid)
   const chats = [...new Set(chatCandidates(key))]
   const chatName = isGroup ? (groupNames[key.remoteJid] || null) : (m.pushName || null)
-  rememberChat(chats[chats.length - 1] || key.remoteJid, chatName, isGroup)
 
   const rules = getRules().filter(r => r.enabled)
   for (const rule of rules) {
@@ -469,3 +536,5 @@ function handleMessage(m) {
     if (!ok) addLog({ ...logBase, ok: false, error: 'queue full, dropped (rate limit protection)' })
   }
 }
+// exported for tests
+export const _ingest = { chats: ingestChats, contacts: ingestContacts, messages: ingestMessages }

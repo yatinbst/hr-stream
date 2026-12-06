@@ -2,7 +2,8 @@ import { config, validateConfig } from './config.js'
 import { loadStore, flushStore } from './store.js'
 import { createServer } from './server.js'
 import { start } from './whatsapp.js'
-import { initDatabase } from './database.js'
+import { initDatabase, flushDatabase } from './database.js'
+import { remoteFlush } from './remote.js'
 
 validateConfig()
 loadStore()
@@ -10,9 +11,18 @@ await initDatabase()
 if (config.dataDir === '/data') {
   console.log('Session data is configured under persistent path /data')
 }
+if (config.turso.url) console.log('Remote SQLite backup (Turso) enabled for the login session')
 createServer().listen(config.port, '0.0.0.0', () => console.log(`API listening on :${config.port}`))
 start().catch(e => { console.error('WhatsApp start failed:', e) })
 
+// On redeploy the platform sends SIGTERM: write everything to disk (and Turso) before exiting.
+let stopping = false
 for (const sig of ['SIGTERM', 'SIGINT']) {
-  process.on(sig, () => { try { flushStore() } finally { process.exit(0) } })
+  process.on(sig, async () => {
+    if (stopping) return
+    stopping = true
+    try { flushStore(); flushDatabase() } catch (e) { console.error('flush failed:', e.message) }
+    try { await Promise.race([remoteFlush(), new Promise(r => setTimeout(r, 4000))]) } catch {}
+    process.exit(0)
+  })
 }

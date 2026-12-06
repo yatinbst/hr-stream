@@ -16,6 +16,19 @@ export const config = {
   logLevel: process.env.LOG_LEVEL || 'warn',
   sessionDbKey: process.env.SESSION_DB_KEY || '',
 
+  // Full chat history sync (all chats incl. non-saved numbers). Uses a desktop-style
+  // device registration, which is what makes WhatsApp send the complete chat list.
+  fullHistory: (process.env.FULL_HISTORY || 'true').toLowerCase() !== 'false',
+  // Keep at most this many messages per chat in the SQLite cache
+  maxMessagesPerChat: int('MAX_MESSAGES_PER_CHAT', 1000),
+
+  // OPTIONAL remote SQLite (Turso / libSQL) mirror of the login session.
+  // Needed ONLY when the host has no persistent disk: /data is wiped on every redeploy there.
+  turso: {
+    url: (process.env.TURSO_DATABASE_URL || '').trim(),
+    authToken: (process.env.TURSO_AUTH_TOKEN || '').trim()
+  },
+
   // Account-safety limits for OUTGOING forwards
   limits: {
     minGapMs: int('MIN_GAP_MS', 4000),        // minimum wait between two sends

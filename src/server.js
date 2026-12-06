@@ -9,7 +9,10 @@ import rateLimit from 'express-rate-limit'
 import { config } from './config.js'
 import { getRules, addRule, updateRule, deleteRule, getLogs } from './store.js'
 import { limiterStats } from './limiter.js'
-import { getStatus, getQr, listChats, logout, requestPairingCode, toJid, listAccounts, createAccount, switchAccount, getActiveAccountIdValue, modifyChat, restartSession, refreshContactsByPhones, inspectChat, fetchChatHistory, updateOwnProfile } from './whatsapp.js'
+import { getStatus, getQr, listChats, logout, requestPairingCode, toJid, listAccounts, createAccount, switchAccount, getActiveAccountIdValue, modifyChat, restartSession, refreshContactsByPhones, inspectChat, fetchChatHistory, updateOwnProfile, getMessages } from './whatsapp.js'
+import { authStats } from './database.js'
+import { exportAuthFiles, importAuthFiles } from './authState.js'
+import { remoteEnabled } from './remote.js'
 
 const keyBuf = () => crypto.createHash('sha256').update(config.apiKey).digest()
 
@@ -54,54 +57,39 @@ export function createServer() {
 
   app.get('/health', (_req, res) => {
     let durable = false
-    let authFiles = 0
     try {
       fs.mkdirSync(config.dataDir, { recursive: true })
       const probe = path.join(config.dataDir, '.persistence-check')
       fs.writeFileSync(probe, 'ok')
       fs.rmSync(probe, { force: true })
       durable = true
-      const countAuth = dir => {
-        if (!fs.existsSync(dir)) return 0
-        return fs.readdirSync(dir).filter(name => name === 'creds.json' || name.endsWith('.json')).length
-      }
-      authFiles = countAuth(path.join(config.dataDir, 'auth'))
-      const accountsDir = path.join(config.dataDir, 'accounts')
-      if (fs.existsSync(accountsDir)) {
-        for (const accountId of fs.readdirSync(accountsDir)) {
-          authFiles += countAuth(path.join(accountsDir, accountId, 'auth'))
-        }
-      }
     } catch {}
-    const databaseFile = path.join(config.dataDir, 'database.db')
-    res.json({ ok: true, dataDir: config.dataDir, durable, authFiles, database: fs.existsSync(databaseFile), databaseFile: 'database.db' })
+    const stats = authStats()
+    res.json({
+      ok: true, dataDir: config.dataDir, durable,
+      sessionInSqlite: stats.files > 0, sessionFiles: stats.files,
+      database: fs.existsSync(path.join(config.dataDir, 'database.db')),
+      sessionDb: fs.existsSync(path.join(config.dataDir, 'session.db')),
+      remoteBackup: remoteEnabled()
+    })
   })
   app.get('/session-health', (_req, res) => {
-    const defaultAuth = path.join(config.dataDir, 'auth')
-    const accountsDir = path.join(config.dataDir, 'accounts')
-    const accountDirs = fs.existsSync(accountsDir) ? fs.readdirSync(accountsDir) : []
+    const stats = authStats()
     res.json({
       dataDir: config.dataDir,
       mountedVolumeLikely: config.dataDir === '/data',
-      defaultAuthExists: fs.existsSync(path.join(defaultAuth, 'creds.json')),
-      accountCount: accountDirs.length
+      sessionInSqlite: stats.files > 0,
+      accountCount: stats.accounts,
+      remoteBackup: remoteEnabled()
     })
   })
 
   const publicDir = path.join(path.dirname(fileURLToPath(import.meta.url)), 'public')
   app.get(['/', '/dashboard'], (_req, res) => res.sendFile(path.join(publicDir, 'index.html')))
 
-  const sessionAuthDir = path.join(config.dataDir, 'auth')
   app.get('/session/export', requireKey, (_req, res) => {
-    try {
-      if (!fs.existsSync(sessionAuthDir)) return res.json({ files: {} })
-      const files = {}
-      for (const name of fs.readdirSync(sessionAuthDir)) {
-        const filePath = path.join(sessionAuthDir, name)
-        if (fs.statSync(filePath).isFile()) files[name] = fs.readFileSync(filePath).toString('base64')
-      }
-      res.json({ files })
-    } catch (e) { res.status(500).json({ error: 'session export failed' }) }
+    try { res.json({ files: exportAuthFiles(getActiveAccountIdValue()) }) }
+    catch (e) { res.status(500).json({ error: 'session export failed' }) }
   })
   app.post('/session/import', requireKey, (req, res) => {
     try {
@@ -109,16 +97,10 @@ export function createServer() {
       if (!files || typeof files !== 'object' || Array.isArray(files)) {
         return res.status(400).json({ error: 'files object is required' })
       }
-      fs.mkdirSync(sessionAuthDir, { recursive: true })
-      for (const [name, encoded] of Object.entries(files)) {
-        if (!/^[A-Za-z0-9._-]+$/.test(name) || typeof encoded !== 'string') {
-          return res.status(400).json({ error: 'invalid session file' })
-        }
-        fs.writeFileSync(path.join(sessionAuthDir, name), Buffer.from(encoded, 'base64'))
-      }
+      importAuthFiles(getActiveAccountIdValue(), files)
       setImmediate(() => restartSession().catch(() => {}))
       res.json({ imported: true })
-    } catch (e) { res.status(500).json({ error: 'session import failed' }) }
+    } catch (e) { res.status(e.status || 500).json({ error: e.status ? e.message : 'session import failed' }) }
   })
 
   const api = express.Router()
@@ -158,6 +140,9 @@ export function createServer() {
 
   api.get('/chats/:jid/inspect', async (req, res, next) => {
     try { res.json(await inspectChat(req.params.jid, req.query.picture === 'high')) } catch (e) { e.status = e.status || 400; next(e) }
+  })
+  api.get('/chats/:jid/messages', (req, res, next) => {
+    try { res.json(getMessages(req.params.jid, req.query.before, req.query.limit)) } catch (e) { e.status = e.status || 400; next(e) }
   })
   api.post('/chats/:jid/history', async (req, res, next) => {
     try { res.json(await fetchChatHistory(req.params.jid, req.body?.quantity, req.body?.oldestMessage)) } catch (e) { e.status = e.status || 400; next(e) }

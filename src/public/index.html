@@ -52,6 +52,17 @@
     #app { display:none; }
     .logs { max-height:280px; overflow:auto; line-height:1.55; }
     .logs > div { padding:8px 0; border-bottom:1px solid #edf1f5; }
+    .chats-wrap { display:grid; grid-template-columns:minmax(220px,320px) minmax(0,1fr); gap:14px; }
+    .chat-list { max-height:420px; overflow:auto; margin-top:8px; border:1px solid var(--line); border-radius:8px; }
+    .chat-item { width:100%; border:0; border-bottom:1px solid #edf1f5; border-radius:0; background:#fff; color:var(--ink); text-align:left; display:block; padding:9px 11px; font-weight:500; min-height:0; }
+    .chat-item:hover,.chat-item.active { background:var(--blue-pale); color:var(--blue-dark); }
+    .chat-item small { display:block; color:var(--muted); font-weight:400; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+    .tag { display:inline-block; font-size:10px; padding:1px 6px; border-radius:9px; margin-left:6px; background:#fbf3df; color:#8a5d0b; font-weight:600; vertical-align:middle; }
+    .msgs { height:340px; overflow:auto; border:1px solid var(--line); border-radius:8px; padding:10px; background:#f7f9fc; margin:8px 0; }
+    .msg { max-width:80%; margin:4px 0; padding:6px 9px; border-radius:8px; background:#fff; border:1px solid var(--line); white-space:pre-wrap; word-break:break-word; font-size:14px; }
+    .msg.me { margin-left:auto; background:#e3f1fb; }
+    .msg small { display:block; color:var(--muted); font-size:11px; }
+    @media (max-width:760px) { .chats-wrap { grid-template-columns:1fr; } }
     @media (max-width:760px) { .grid { grid-template-columns:1fr; } main { padding:16px; } header { height:64px; } #login { margin:48px 16px; } table { display:block; overflow-x:auto; white-space:nowrap; } }
   </style>
 </head>
@@ -97,6 +108,25 @@
         </section>
       </div>
       <section class="panel" style="margin-top:16px">
+        <h2>Chats</h2>
+        <p class="muted" style="margin-top:-8px">All chats like WhatsApp: saved contacts, numbers that are not in your contacts, and groups.</p>
+        <div class="chats-wrap">
+          <div>
+            <input id="chatSearch" type="search" placeholder="Search name or number" autocomplete="off">
+            <div id="chatList" class="chat-list"><div class="chat-empty">Loading...</div></div>
+          </div>
+          <div>
+            <strong id="chatHead" class="muted">Select a chat</strong>
+            <div id="chatMsgs" class="msgs"></div>
+            <div class="actions">
+              <button id="loadOlder" class="secondary" disabled>Load older messages</button>
+              <button id="reloadMsgs" class="secondary" disabled>Reload</button>
+            </div>
+            <p id="chatNote" class="muted"></p>
+          </div>
+        </div>
+      </section>
+      <section class="panel" style="margin-top:16px">
         <h2>Recent activity</h2>
         <div id="logs" class="logs muted">Loading...</div>
       </section>
@@ -122,6 +152,8 @@
           .filter((chat, index, all) => chat?.jid && all.findIndex(c => c.jid === chat.jid) === index)
           .sort((a, b) => String(a.name || a.jid).localeCompare(String(b.name || b.jid), undefined, { sensitivity: 'base' }));
         window.allChats = chatOptions;
+        window.allChatsByRecent = [...chats.groups, ...chats.contacts].filter(c => c.hasChat).sort((a, b) => (b.lastMessageAt || 0) - (a.lastMessageAt || 0));
+        renderChatList();
         setupChatPicker(document.getElementById('ruleSources'), document.getElementById('sourceChatResults'), chatOptions);
         setupChatPicker(document.getElementById('ruleDestination'), document.getElementById('destinationChatResults'), chatOptions);
         document.getElementById('accountSelect').innerHTML = accountData.accounts.map(account => `<option value="${escapeHtml(account.id)}" ${account.active ? 'selected' : ''}>${escapeHtml(account.name)} · ${escapeHtml(account.status || 'starting')}</option>`).join('');
@@ -181,6 +213,48 @@
         }
       });
     }
+
+    // ---------- chats browser ----------
+    let currentChat = null, chatMsgs = [];
+    const fmtTime = sec => sec ? new Date(sec * 1000).toLocaleString([], { dateStyle: 'short', timeStyle: 'short' }) : '';
+    function renderChatList() {
+      const q = document.getElementById('chatSearch').value.trim().toLowerCase();
+      const list = (window.allChatsByRecent || []).filter(c => !q || `${c.name} ${c.pushName || ''} ${c.jid} ${c.phone ? '+' + c.phone : ''}`.toLowerCase().includes(q)).slice(0, 300);
+      document.getElementById('chatList').innerHTML = list.length ? list.map(c => `<button type="button" class="chat-item ${currentChat && currentChat.jid === c.jid ? 'active' : ''}" data-jid="${escapeHtml(c.jid)}">${escapeHtml(c.name)}${!c.isGroup && !c.saved ? '<span class="tag">not in contacts</span>' : ''}${c.isGroup ? '<span class="tag" style="background:#e3f1fb;color:#155a91">group</span>' : ''}<small>${escapeHtml(c.phone ? '+' + c.phone : c.jid)}${c.lastMessageAt ? ' · ' + escapeHtml(fmtTime(c.lastMessageAt)) : ''}</small></button>`).join('') : '<div class="chat-empty">No chats yet. Re-link the device once to sync the full chat list.</div>';
+    }
+    function renderMsgs(scrollToEnd) {
+      const box = document.getElementById('chatMsgs');
+      box.innerHTML = chatMsgs.length ? chatMsgs.map(m => `<div class="msg ${m.fromMe ? 'me' : ''}"><small>${escapeHtml((m.fromMe ? 'You' : (m.pushName || m.participant || '')) + ' · ' + fmtTime(m.ts))}</small>${escapeHtml(m.text || '[' + (m.type || 'message') + ']')}</div>`).join('') : '<span class="muted">No messages stored for this chat yet.</span>';
+      if (scrollToEnd) box.scrollTop = box.scrollHeight;
+    }
+    async function openChat(jid) {
+      currentChat = (window.allChatsByRecent || []).find(c => c.jid === jid) || { jid, name: jid };
+      document.getElementById('chatHead').textContent = currentChat.name + (currentChat.phone ? ' · +' + currentChat.phone : '');
+      document.getElementById('chatNote').textContent = '';
+      document.getElementById('loadOlder').disabled = false; document.getElementById('reloadMsgs').disabled = false;
+      renderChatList();
+      try { chatMsgs = (await api('/chats/' + encodeURIComponent(jid) + '/messages?limit=50')).messages; renderMsgs(true); } catch (e) { alert(e.message); }
+    }
+    async function loadOlder() {
+      if (!currentChat) return;
+      const enc = encodeURIComponent(currentChat.jid), note = document.getElementById('chatNote');
+      const query = () => api('/chats/' + enc + '/messages?limit=50' + (chatMsgs[0] ? '&before=' + chatMsgs[0].ts : ''));
+      try {
+        let r = await query();
+        if (!r.messages.length) {                       // nothing older stored -> ask the phone
+          note.textContent = 'Asking your phone for older messages...';
+          await api('/chats/' + enc + '/history', { method: 'POST', body: JSON.stringify({ quantity: 50 }) });
+          for (let i = 0; i < 4 && !r.messages.length; i++) { await new Promise(res => setTimeout(res, 2500)); r = await query(); }
+        }
+        if (r.messages.length) { chatMsgs = [...r.messages, ...chatMsgs]; renderMsgs(false); note.textContent = ''; }
+        else note.textContent = 'No older messages received yet. The phone may still be sending - try again in a few seconds.';
+      } catch (e) { note.textContent = e.message; }
+    }
+    document.getElementById('chatSearch').addEventListener('input', renderChatList);
+    document.getElementById('chatList').addEventListener('click', e => { const b = e.target.closest('[data-jid]'); if (b) openChat(b.dataset.jid); });
+    document.getElementById('loadOlder').addEventListener('click', loadOlder);
+    document.getElementById('reloadMsgs').addEventListener('click', () => currentChat && openChat(currentChat.jid));
+
     function unlock() { login.style.display='none'; app.style.display='block'; refresh(); }
     function lock() { sessionStorage.removeItem('wa_api_key'); key=''; app.style.display='none'; login.style.display='block'; }
 
