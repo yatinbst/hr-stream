@@ -111,6 +111,43 @@ function extractVisibleText(content, type) {
   return [...new Set(found)].join('\n') || null
 }
 
+/** Text of business / template / interactive messages (OTP "Copy code", buttons, CTA links). */
+function businessText(content) {
+  const parts = []
+  const push = v => { if (typeof v === 'string' && v.trim()) parts.push(v.trim()) }
+  const tpl = content?.templateMessage?.hydratedTemplate || content?.templateMessage?.hydratedFourRowTemplate
+  if (tpl) {
+    push(tpl.hydratedTitleText); push(tpl.hydratedContentText); push(tpl.hydratedFooterText)
+    for (const b of tpl.hydratedButtons || []) push(b?.quickReplyButton?.displayText || b?.urlButton?.displayText || b?.callButton?.displayText)
+  }
+  const im = content?.interactiveMessage
+  if (im) {
+    push(im.header?.title); push(im.body?.text); push(im.footer?.text)
+    for (const b of im.nativeFlowMessage?.buttons || []) {
+      let params = null
+      try { params = b?.buttonParamsJson ? JSON.parse(b.buttonParamsJson) : null } catch {}
+      if (b?.name === 'cta_copy' && params?.copy_code) push(`Code: ${params.copy_code}`)
+      else push(params?.display_text)
+    }
+  }
+  const bm = content?.buttonsMessage
+  if (bm) {
+    push(bm.contentText); push(bm.footerText)
+    for (const b of bm.buttons || []) push(b?.buttonText?.displayText)
+  }
+  const hs = content?.highlyStructuredMessage?.hydratedHsm?.hydratedTemplate
+  if (hs) { push(hs.hydratedTitleText); push(hs.hydratedContentText); push(hs.hydratedFooterText) }
+  return parts.length ? [...new Set(parts)].join('\n') : null
+}
+
+/** Messages WhatsApp delivered but we could not read (decrypt failed / placeholder). */
+const WAITING_TEXT = '⏳ Waiting for this message (WhatsApp has not delivered its content yet)'
+function stubInfo(m) {
+  const stub = m?.messageStubType
+  const params = m?.messageStubParameters
+  return { stub: stub ?? null, params: Array.isArray(params) ? params.join(' | ') : null }
+}
+
 function textOf(content, type) {
   const c = content?.[type]
   switch (type) {
@@ -126,6 +163,8 @@ function textOf(content, type) {
     case 'locationMessage': case 'liveLocationMessage': return '📍 Location'
     case 'pollCreationMessage': case 'pollCreationMessageV2': case 'pollCreationMessageV3': return `📊 ${c?.name || 'Poll'}`
     default: {
+      const biz = businessText(content)
+      if (biz) return biz
       const wanted = new Set(['text', 'caption', 'title', 'footer', 'description', 'displayText', 'selectedDisplayText', 'selectedRowId', 'name', 'hydratedContentText', 'hydratedTitleText', 'hydratedFooterText'])
       const found = []
       const walk = value => {
@@ -191,15 +230,26 @@ function ingestMessages(messages) {
     const key = m?.key
     const lidJid = key?.remoteJid
     const jid = key?.remoteJidAlt || lidJid
-    if (skipJid(jid) || !key.id || !m.message) continue
-    const content = normalizeMessageContent(m.message)
-    const type = content ? getContentType(content) : null
-    if (!type || SKIP_TYPES.has(type) || type === 'placeholderMessage') continue
-    const ts = num(m.messageTimestamp)
+    if (skipJid(jid) || !key.id) continue
+    const ts = num(m.messageTimestamp) || Math.floor(Date.now() / 1000)
     const isGroup = !!isJidGroup(jid)
+
+    // no readable content: decrypt failure stub (CIPHERTEXT / "Message absent from node") or placeholderMessage
+    const content = m.message ? normalizeMessageContent(m.message) : null
+    const type = content ? getContentType(content) : null
+    let waiting = false, stub = null
+    if (!m.message || !type || type === 'placeholderMessage') {
+      if (key.fromMe) continue
+      waiting = true; stub = stubInfo(m)
+      logger.warn({ jid, id: key.id, type, ...stub }, 'message content unavailable (business/placeholder/decrypt failure)')
+    } else if (SKIP_TYPES.has(type)) continue
+
     if (isLidUser(lidJid) && isPnUser(key.remoteJidAlt)) { rememberMapping(lidJid, key.remoteJidAlt); links.push({ lid: lidJid, pn: key.remoteJidAlt }) }
     msgs.push({
-      jid, id: key.id, fromMe: !!key.fromMe, ts, type, text: textOf(content, type),
+      jid, id: key.id, fromMe: !!key.fromMe, ts,
+      type: waiting ? 'waiting' : type,
+      text: waiting ? WAITING_TEXT + (stub?.params ? ` [${stub.params}]` : '') : textOf(content, type),
+      waiting,
       participant: isGroup ? (key.participantAlt || key.participant || m.participant || null) : null,
       pushName: key.fromMe ? null : (m.pushName || null)
     })
@@ -352,6 +402,10 @@ export async function start(accountId = getActiveAccountId(), accountName) {
 
   mySock.ev.on('messages.upsert', ({ messages, type }) => {
     if (!alive()) return
+    for (const m of messages || []) {
+      const c = m?.message ? normalizeMessageContent(m.message) : null
+      logger.info({ upsertType: type, jid: m?.key?.remoteJid, alt: m?.key?.remoteJidAlt, id: m?.key?.id, kind: c ? getContentType(c) : null, ...stubInfo(m) }, 'messages.upsert')
+    }
     try { ingestMessages(messages) } catch (e) { logger.error(e, 'saving messages failed') }
     // Process every upsert variant; handleMessage applies timestamp, duplicate, placeholder,
     // source-rule, and rate-limit guards. This avoids dropping live resend/append variants.
@@ -667,6 +721,7 @@ function handleMessage(m) {
     }
     walkText(content)
     const text = (baseText && !/^\[[^\]]+\]$/.test(baseText) ? baseText : null)
+      || businessText(content)
       || templateText
       || interactiveText
       || (buttonTexts.length ? `${recursiveText.join('\n')}\n${buttonTexts.join('\n')}`.trim() : [...new Set(recursiveText)].join('\n'))

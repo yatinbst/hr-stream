@@ -304,9 +304,11 @@ export function insertMessages(list) {
   inTransaction(mainDb, () => {
     for (const m of list) {
       if (!m?.jid || !m?.id) continue
+      // a "waiting" stub must never overwrite real content; real content always replaces a stub
       mainDb.run(
         `INSERT INTO messages(jid,id,from_me,participant,push_name,ts,type,text) VALUES(?,?,?,?,?,?,?,?)
-         ON CONFLICT(jid,id) DO UPDATE SET text=COALESCE(excluded.text,text), type=COALESCE(excluded.type,type), ts=COALESCE(excluded.ts,ts)`,
+         ON CONFLICT(jid,id) DO UPDATE SET text=COALESCE(excluded.text,text), type=COALESCE(excluded.type,type), ts=COALESCE(excluded.ts,ts)
+         WHERE ${m.waiting ? "0" : "1"}`,
         [m.jid, m.id, m.fromMe ? 1 : 0, nz(m.participant), nz(m.pushName), m.ts || 0, nz(m.type), nz(m.text)])
       touched.add(m.jid)
     }
