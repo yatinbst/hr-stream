@@ -52,7 +52,7 @@ export async function start() {
     ...(version ? { version } : {}),
     auth: state,
     logger,
-    browser: Browsers.macOS('Desktop'),
+    browser: Browsers.baileys(config.deviceName),
     markOnlineOnConnect: false,     // don't look "always online"
     syncFullHistory: false,
     generateHighQualityLinkPreview: false
