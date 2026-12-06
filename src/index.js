@@ -2,9 +2,11 @@ import { config, validateConfig } from './config.js'
 import { loadStore, flushStore } from './store.js'
 import { createServer } from './server.js'
 import { start } from './whatsapp.js'
+import { initDatabase } from './database.js'
 
 validateConfig()
 loadStore()
+await initDatabase()
 if (config.dataDir === '/data') {
   console.log('Session data is configured under persistent path /data')
 }

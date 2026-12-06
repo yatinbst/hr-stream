@@ -14,6 +14,7 @@ export const config = {
   dataDir: path.resolve(process.env.DATA_DIR || './data'),
   deviceName: (process.env.DEVICE_NAME || 'HR Stream').trim().slice(0, 50),
   logLevel: process.env.LOG_LEVEL || 'warn',
+  sessionDbKey: process.env.SESSION_DB_KEY || '',
 
   // Account-safety limits for OUTGOING forwards
   limits: {

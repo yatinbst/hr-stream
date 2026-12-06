@@ -73,7 +73,8 @@ export function createServer() {
         }
       }
     } catch {}
-    res.json({ ok: true, dataDir: config.dataDir, durable, authFiles })
+    const databaseFile = path.join(config.dataDir, 'database.db')
+    res.json({ ok: true, dataDir: config.dataDir, durable, authFiles, database: fs.existsSync(databaseFile), databaseFile: 'database.db' })
   })
   app.get('/session-health', (_req, res) => {
     const defaultAuth = path.join(config.dataDir, 'auth')
@@ -160,7 +161,7 @@ export function createServer() {
       const chats = await listChats(req.query.q, req.query.limit)
       const groups = chats.filter(chat => chat.isGroup)
       const contacts = chats.filter(chat => !chat.isGroup)
-      res.json({ groups, contacts })
+      res.json({ groups, contacts, count: chats.length })
     } catch (e) { next(e) }
   })
 

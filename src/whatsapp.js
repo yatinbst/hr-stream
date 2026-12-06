@@ -10,6 +10,7 @@ import makeWASocket, {
 import { config } from './config.js'
 import { getRules, getSeenChats, rememberChat, addLog, getAccounts, getActiveAccountId, upsertAccount, setActiveAccountId, removeAccount } from './store.js'
 import { enqueue } from './limiter.js'
+import { initDatabase, restoreAuthDirectory, syncAuthDirectory, upsertChat, upsertBusinessProfile, listDatabaseChats } from './database.js'
 
 const logger = pino({ level: config.logLevel })
 const AUTH_DIR = () => path.join(config.dataDir, 'auth')
@@ -56,6 +57,8 @@ export async function start(accountId = getActiveAccountId(), accountName = 'Wha
     ? AUTH_DIR()
     : path.join(config.dataDir, 'accounts', accountId, 'auth')
   fs.mkdirSync(authDir, { recursive: true })
+  await initDatabase()
+  restoreAuthDirectory(accountId, authDir)
   const authState = await useMultiFileAuthState(authDir)
 
   closeAuth = authState.close
@@ -74,7 +77,10 @@ export async function start(accountId = getActiveAccountId(), accountName = 'Wha
     generateHighQualityLinkPreview: false
   })
 
-  sock.ev.on('creds.update', saveCreds)
+  sock.ev.on('creds.update', async () => {
+    await saveCreds()
+    syncAuthDirectory(accountId, authDir)
+  })
 
   sock.ev.on('connection.update', async ({ connection, lastDisconnect, qr }) => {
     if (qr) {
@@ -87,6 +93,7 @@ export async function start(accountId = getActiveAccountId(), accountName = 'Wha
       upsertAccount({ id: activeAccountId, name: accountName, status: 'open', phone: sock.user?.id?.split(':')[0] || null, updatedAt: Date.now() })
       addLog({ type: 'system', message: `Connected as ${sock.user?.id}` })
       refreshGroups()
+      refreshContacts()
     }
     if (connection === 'close') {
       const code = lastDisconnect?.error?.output?.statusCode
@@ -116,8 +123,10 @@ export async function start(accountId = getActiveAccountId(), accountName = 'Wha
       if (!isJidGroup(chat.id)) {
         contactNames[chat.id] = chatNames[chat.id]
         rememberChat(chat.id, chatNames[chat.id], false)
+        upsertChat({ jid: chat.id, name: chatNames[chat.id], isGroup: false })
       } else {
         rememberChat(chat.id, chatNames[chat.id], true)
+        upsertChat({ jid: chat.id, name: chatNames[chat.id], isGroup: true })
       }
     }
   }
@@ -171,6 +180,14 @@ async function refreshContacts() {
           contactNames[chat.id] = name
           chatNames[chat.id] = name
           rememberChat(chat.id, name, false)
+          upsertChat({ jid: chat.id, name, isGroup: false })
+          try {
+            const profile = await sock.getBusinessProfile(chat.id)
+            if (profile) {
+              upsertBusinessProfile(chat.id, profile)
+              upsertChat({ jid: chat.id, name, isGroup: false, businessProfile: profile })
+            }
+          } catch {}
         }
       }
     }
@@ -206,7 +223,8 @@ export async function listChats(search = '', limit = 5000) {
     }
   }
   const query = String(search || '').trim().toLowerCase()
-  const chats = [...groups, ...contacts]
+  const cached = listDatabaseChats(search, limit)
+  const chats = [...groups, ...contacts, ...cached].filter((chat, index, all) => chat?.jid && all.findIndex(item => item.jid === chat.jid) === index)
   const filtered = query
     ? chats.filter(chat => `${chat.name || ''} ${chat.jid || ''}`.toLowerCase().includes(query))
     : chats
