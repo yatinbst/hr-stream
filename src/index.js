@@ -5,6 +5,9 @@ import { start } from './whatsapp.js'
 
 validateConfig()
 loadStore()
+if (config.dataDir === '/data') {
+  console.log('Session data is configured under persistent path /data')
+}
 createServer().listen(config.port, '0.0.0.0', () => console.log(`API listening on :${config.port}`))
 start().catch(e => { console.error('WhatsApp start failed:', e) })
 

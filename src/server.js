@@ -1,4 +1,5 @@
 import crypto from 'node:crypto'
+import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import express from 'express'
@@ -51,7 +52,40 @@ export function createServer() {
   app.use(helmet({ contentSecurityPolicy: false }))
   app.use(express.json({ limit: '20kb' }))
 
-  app.get('/health', (_req, res) => res.json({ ok: true }))
+  app.get('/health', (_req, res) => {
+    let durable = false
+    let authFiles = 0
+    try {
+      fs.mkdirSync(config.dataDir, { recursive: true })
+      const probe = path.join(config.dataDir, '.persistence-check')
+      fs.writeFileSync(probe, 'ok')
+      fs.rmSync(probe, { force: true })
+      durable = true
+      const countAuth = dir => {
+        if (!fs.existsSync(dir)) return 0
+        return fs.readdirSync(dir).filter(name => name === 'creds.json' || name.endsWith('.json')).length
+      }
+      authFiles = countAuth(path.join(config.dataDir, 'auth'))
+      const accountsDir = path.join(config.dataDir, 'accounts')
+      if (fs.existsSync(accountsDir)) {
+        for (const accountId of fs.readdirSync(accountsDir)) {
+          authFiles += countAuth(path.join(accountsDir, accountId, 'auth'))
+        }
+      }
+    } catch {}
+    res.json({ ok: true, dataDir: config.dataDir, durable, authFiles })
+  })
+  app.get('/session-health', (_req, res) => {
+    const defaultAuth = path.join(config.dataDir, 'auth')
+    const accountsDir = path.join(config.dataDir, 'accounts')
+    const accountDirs = fs.existsSync(accountsDir) ? fs.readdirSync(accountsDir) : []
+    res.json({
+      dataDir: config.dataDir,
+      mountedVolumeLikely: config.dataDir === '/data',
+      defaultAuthExists: fs.existsSync(path.join(defaultAuth, 'creds.json')),
+      accountCount: accountDirs.length
+    })
+  })
 
   const publicDir = path.join(path.dirname(fileURLToPath(import.meta.url)), 'public')
   app.get(['/', '/dashboard'], (_req, res) => res.sendFile(path.join(publicDir, 'index.html')))
