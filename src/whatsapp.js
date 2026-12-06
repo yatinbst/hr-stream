@@ -39,7 +39,8 @@ const lidToPn = new Map()               // @lid <-> phone jid pairs learnt from 
 const pnToLid = new Map()
 const SKIP_TYPES = new Set([
   'protocolMessage', 'reactionMessage', 'senderKeyDistributionMessage',
-  'pollUpdateMessage', 'messageContextInfo', 'keepInAppMessage', 'encReactionMessage'
+  'pollUpdateMessage', 'messageContextInfo', 'keepInAppMessage', 'encReactionMessage',
+  'placeholderMessage'
 ])
 
 export function getStatus() {
@@ -152,11 +153,11 @@ function ingestMessages(messages) {
   const links = []
   for (const m of messages || []) {
     const key = m?.key
-    const jid = key?.remoteJid
+    const jid = key?.remoteJidAlt || key?.remoteJid
     if (skipJid(jid) || !key.id || !m.message) continue
     const content = normalizeMessageContent(m.message)
     const type = content ? getContentType(content) : null
-    if (!type || SKIP_TYPES.has(type)) continue
+    if (!type || SKIP_TYPES.has(type) || type === 'placeholderMessage') continue
     const ts = num(m.messageTimestamp)
     const isGroup = !!isJidGroup(jid)
     if (isLidUser(jid) && isPnUser(key.remoteJidAlt)) { rememberMapping(jid, key.remoteJidAlt); links.push({ lid: jid, pn: key.remoteJidAlt }) }
@@ -205,11 +206,13 @@ export async function start(accountId = getActiveAccountId(), accountName) {
   sock = makeWASocket({
     auth: state,
     logger,
-    // Use Baileys' standard browser identity while pairing; an aggressive desktop identity
-    // can make WhatsApp reject a fresh session with 428 before it emits a QR.
-    browser: Browsers.baileys(config.deviceName),
+    // Fresh QR pairing stays on the standard profile to avoid 428. Registered sessions
+    // use macOS Desktop so WhatsApp returns the complete history payload.
+    browser: state.creds.registered && config.fullHistory
+      ? Browsers.macOS('Desktop')
+      : Browsers.baileys(config.deviceName),
     markOnlineOnConnect: false,     // don't look "always online"
-    syncFullHistory: true,
+    syncFullHistory: config.fullHistory,
     generateHighQualityLinkPreview: false
   })
   const mySock = sock
@@ -558,6 +561,10 @@ function handleMessage(m) {
   const content = normalizeMessageContent(m.message)
   const ctype = content ? getContentType(content) : null
   if (!ctype || SKIP_TYPES.has(ctype)) return
+  if (ctype === 'placeholderMessage' || m.message?.placeholderMessage) {
+    if (key.id) seenIds.delete(key.id)
+    return
+  }
 
   const isGroup = !!isJidGroup(key.remoteJid)
   const chats = [...new Set(chatCandidates(key))]
@@ -592,9 +599,30 @@ function handleMessage(m) {
       || content.listResponseMessage?.title
       || content.listResponseMessage?.singleSelectReply?.selectedRowId
       || null
-    const text = textOf(content, ctype) === `[${String(ctype).replace(/Message$/, '')}]`
-      ? (templateText || interactiveText)
-      : textOf(content, ctype)
+    const baseText = textOf(content, ctype)
+    const recursiveText = []
+    const wantedKeys = new Set(['text', 'caption', 'title', 'footer', 'description', 'displayText', 'selectedDisplayText', 'selectedRowId', 'name', 'hydratedContentText', 'hydratedTitleText', 'hydratedFooterText'])
+    const walkText = value => {
+      if (!value) return
+      if (typeof value === 'string') {
+        if (value.trim()) recursiveText.push(value.trim())
+        return
+      }
+      if (Array.isArray(value)) { for (const item of value) walkText(item); return }
+      if (typeof value === 'object') {
+        for (const [key, item] of Object.entries(value)) {
+          if (wantedKeys.has(key) && typeof item === 'string') {
+            if (item.trim()) recursiveText.push(item.trim())
+          } else walkText(item)
+        }
+      }
+    }
+    walkText(content)
+    const text = (baseText && !/^\[[^\]]+\]$/.test(baseText) ? baseText : null)
+      || templateText
+      || interactiveText
+      || [...new Set(recursiveText)].join('\n')
+      || null
     const prefix = String(rule.prefix || '').trim()
     const suffix = String(rule.suffix || '').trim()
 
