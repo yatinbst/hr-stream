@@ -108,14 +108,23 @@ export async function start(accountId = getActiveAccountId(), accountName = 'Wha
     for (const g of updates) if (g.id && g.subject) groupNames[g.id] = g.subject
   })
 
-  sock.ev.on('chats.upsert', chats => {
-    for (const chat of chats) {
-      if (chat.id && chat.name) chatNames[chat.id] = chat.name
+  const ingestChats = chats => {
+    for (const chat of chats || []) {
+      if (!chat?.id) continue
+      chatNames[chat.id] = chat.name || chat.subject || chat.notify || chatNames[chat.id] || chat.id
+      if (!isJidGroup(chat.id) && !chatNames[chat.id]) contactNames[chat.id] = chat.id
+      rememberChat(chat.id, chatNames[chat.id], isJidGroup(chat.id))
     }
-  })
-  sock.ev.on('chats.update', chats => {
-    for (const chat of chats) {
-      if (chat.id && chat.name) chatNames[chat.id] = chat.name
+  }
+  sock.ev.on('chats.set', ({ chats }) => ingestChats(chats))
+  sock.ev.on('chats.upsert', ingestChats)
+  sock.ev.on('chats.update', ingestChats)
+  sock.ev.on('contacts.set', ({ contacts }) => {
+    for (const contact of contacts || []) {
+      if (contact.id) {
+        contactNames[contact.id] = contact.notify || contact.name || contactNames[contact.id] || contact.id
+        rememberChat(contact.id, contactNames[contact.id], false)
+      }
     }
   })
   sock.ev.on('contacts.upsert', contacts => {
@@ -144,7 +153,7 @@ async function refreshGroups() {
   } catch (e) { logger.warn(e, 'could not fetch groups') }
 }
 
-export async function listChats() {
+export async function listChats(search = '', limit = 5000) {
   if (status === 'open') await refreshGroups()
   const groups = Object.entries(groupNames).map(([jid, name]) => ({ jid, name, isGroup: true }))
   const seenContacts = getSeenChats().filter(chat => !chat.isGroup)
@@ -163,7 +172,12 @@ export async function listChats() {
       contacts.push({ jid, name: contactNames[jid] || jid, isGroup: false })
     }
   }
-  return [...groups, ...contacts]
+  const query = String(search || '').trim().toLowerCase()
+  const chats = [...groups, ...contacts]
+  const filtered = query
+    ? chats.filter(chat => `${chat.name || ''} ${chat.jid || ''}`.toLowerCase().includes(query))
+    : chats
+  return filtered.slice(0, Math.max(1, Number(limit) || 5000))
 }
 
 function wipeAuth() {

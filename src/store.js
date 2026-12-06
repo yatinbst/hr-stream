@@ -5,7 +5,7 @@ import { config } from './config.js'
 
 const FILE = () => path.join(config.dataDir, 'store.json')
 const MAX_LOGS = 500
-const MAX_SEEN = 1000
+const MAX_SEEN = 5000
 
 const state = { rules: [], seenChats: {}, logs: [], accounts: [], activeAccountId: 'default' }
 let saveTimer = null

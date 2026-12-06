@@ -82,9 +82,9 @@ export function createServer() {
     try { res.json(await switchAccount(req.params.id)) } catch (e) { e.status = 400; next(e) }
   })
 
-  api.get('/chats', async (_q, res, next) => {
+  api.get('/chats', async (req, res, next) => {
     try {
-      const chats = await listChats()
+      const chats = await listChats(req.query.q, req.query.limit)
       const groups = chats.filter(chat => chat.isGroup)
       const contacts = chats.filter(chat => !chat.isGroup)
       res.json({ groups, contacts })
