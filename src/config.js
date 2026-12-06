@@ -11,7 +11,8 @@ export const config = {
   apiKey: process.env.API_KEY || '',
   dashboardOrigins: (process.env.DASHBOARD_ORIGIN || '')
     .split(',').map(s => s.trim()).filter(Boolean),
-  dataDir: path.resolve(process.env.DATA_DIR || './data'),
+  // Railway: a attached Volume exposes its mount path here, so sessions survive redeploys with no extra setup
+  dataDir: path.resolve(process.env.DATA_DIR || process.env.RAILWAY_VOLUME_MOUNT_PATH || './data'),
   deviceName: (process.env.DEVICE_NAME || 'HR Stream').trim().slice(0, 50),
   logLevel: process.env.LOG_LEVEL || 'warn',
   sessionDbKey: process.env.SESSION_DB_KEY || '',
