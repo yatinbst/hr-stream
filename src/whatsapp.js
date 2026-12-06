@@ -23,7 +23,8 @@ let chatNames = {}
 let contactNames = {}
 let activeAccountId = getActiveAccountId()
 let closeAuth = null
-const seenIds = new Set()          // de-dupe message ids
+const seenIds = new Set()
+const lastMessages = new Map()          // de-dupe message ids
 const SKIP_TYPES = new Set([
   'protocolMessage', 'reactionMessage', 'senderKeyDistributionMessage',
   'pollUpdateMessage', 'messageContextInfo', 'keepInAppMessage', 'encReactionMessage'
@@ -184,6 +185,33 @@ function wipeAuth() {
   try { fs.rmSync(AUTH_DIR(), { recursive: true, force: true }) } catch {}
 }
 
+export async function modifyChat(jid, action, value) {
+  const normalized = toJid(jid)
+  if (!normalized) throw new Error('Invalid chat JID')
+
+  let modification
+  if (action === 'archive') {
+    if (value === true && !lastMessages.get(normalized)) throw new Error('Receive or synchronize one message in this chat before archiving')
+    modification = { archive: value === true, lastMessages: lastMessages.get(normalized) ? [lastMessages.get(normalized)] : [] }
+  }
+  else if (action === 'pin') modification = { pin: value === true }
+  else if (action === 'mute') {
+    const durations = { eightHours: 8 * 60 * 60 * 1000, sevenDays: 7 * 24 * 60 * 60 * 1000 }
+    modification = { mute: value === null || value === 'off' ? null : durations[value] }
+    if (value !== null && value !== 'off' && !modification.mute) throw new Error('Mute duration must be eightHours or sevenDays')
+  }
+  else if (action === 'markRead') {
+    if (!lastMessages.get(normalized)) throw new Error('Receive or synchronize one message in this chat before changing read state')
+    modification = { markRead: value === true, lastMessages: [lastMessages.get(normalized)] }
+  }
+  else throw new Error('Unsupported chat action')
+
+  if (status !== 'open' || !sock) throw new Error('WhatsApp is not connected')
+  await sock.chatModify(modification, normalized)
+  addLog({ type: 'chat', message: `${action} updated for ${normalized}` })
+  return { jid: normalized, action, ok: true }
+}
+
 export async function logout(accountId = getActiveAccountId()) {
   try { await sock?.logout() } catch {}
   try { closeAuth?.() } catch {}
@@ -259,6 +287,10 @@ function handleMessage(m) {
   if (key.id) { seenIds.add(key.id); if (seenIds.size > 5000) seenIds.delete(seenIds.values().next().value) }
 
   const ts = Number(m.messageTimestamp || 0) * 1000
+  lastMessages.set(key.remoteJid, {
+    key,
+    messageTimestamp: Number(m.messageTimestamp || Math.floor(Date.now() / 1000))
+  })
   if (ts && Date.now() - ts > config.limits.maxMessageAgeSec * 1000) return
 
   const content = normalizeMessageContent(m.message)

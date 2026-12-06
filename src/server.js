@@ -9,7 +9,7 @@ import rateLimit from 'express-rate-limit'
 import { config } from './config.js'
 import { getRules, addRule, updateRule, deleteRule, getLogs } from './store.js'
 import { limiterStats } from './limiter.js'
-import { getStatus, getQr, listChats, logout, requestPairingCode, toJid, listAccounts, createAccount, switchAccount, getActiveAccountIdValue } from './whatsapp.js'
+import { getStatus, getQr, listChats, logout, requestPairingCode, toJid, listAccounts, createAccount, switchAccount, getActiveAccountIdValue, modifyChat } from './whatsapp.js'
 
 const keyBuf = () => crypto.createHash('sha256').update(config.apiKey).digest()
 
@@ -104,6 +104,15 @@ export function createServer() {
     try { res.json({ code: await requestPairingCode(req.body?.phone) }) } catch (e) { e.status = 400; next(e) }
   })
   api.post('/logout', async (_q, res) => { await logout(); res.json({ ok: true }) })
+  api.post('/chats/:jid/action', async (req, res, next) => {
+    try {
+      const allowedActions = new Set(['archive', 'pin', 'mute', 'markRead'])
+      if (!allowedActions.has(req.body?.action)) throw Object.assign(new Error('Unsupported chat action'), { status: 400 })
+      const jid = String(req.params.jid || '')
+      const value = req.body.action === 'mute' ? req.body.value : req.body.value === true
+      res.json(await modifyChat(jid, req.body.action, value))
+    } catch (e) { e.status = e.status || 400; next(e) }
+  })
   api.get('/accounts', (_q, res) => res.json({ accounts: listAccounts() }))
   api.post('/accounts', async (req, res, next) => {
     try {
