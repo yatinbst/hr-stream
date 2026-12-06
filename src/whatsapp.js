@@ -4,7 +4,7 @@ import crypto from 'node:crypto'
 import pino from 'pino'
 import QRCode from 'qrcode'
 import makeWASocket, {
-  Browsers, DisconnectReason,
+  Browsers, DisconnectReason, downloadMediaMessage,
   getContentType, normalizeMessageContent, jidNormalizedUser, isJidGroup, isJidStatusBroadcast,
   isJidBroadcast, isJidNewsletter, isLidUser, isPnUser, toNumber
 } from 'baileys'
@@ -519,9 +519,9 @@ export function getActiveAccountIdValue() {
 }
 
 function chatCandidates(key) {
-  const base = [key.remoteJid, key.remoteJidAlt].filter(Boolean).map(j => jidNormalizedUser(j))
-  const extra = base.map(j => lidToPn.get(j) || pnToLid.get(j)).filter(Boolean)
-  return [...base, ...extra]
+  const base = [key.remoteJid, key.remoteJidAlt, key.participant, key.participantAlt].filter(Boolean).map(j => jidNormalizedUser(j))
+  const extra = base.flatMap(j => [lidToPn.get(j), pnToLid.get(j)]).filter(Boolean)
+  return [...new Set([...base, ...extra])]
 }
 
 function handleMessage(m) {
@@ -559,7 +559,7 @@ function handleMessage(m) {
 
     const sender = m.pushName || (key.participantAlt || key.participant || key.remoteJidAlt || key.remoteJid).split('@')[0]
     const header = isGroup ? `📩 ${sender} · ${chatName || 'Group'}` : `📩 ${sender}`
-    const text = content.conversation || content.extendedTextMessage?.text
+    const text = textOf(content, ctype)
     const prefix = String(rule.prefix || '').trim()
     const suffix = String(rule.suffix || '').trim()
 
@@ -584,7 +584,22 @@ function handleMessage(m) {
       const prefixText = [rule.showSender ? header : null, prefix].filter(Boolean).join('\n\n')
       const suffixText = suffix
       if (prefixText) enqueue(() => job({ text: prefixText }, 'prefix'))
-      ok = enqueue(() => job({ forward: m }))
+      ok = enqueue(async () => {
+        try {
+          const buffer = await downloadMediaMessage(m, 'buffer', {})
+          const media = content[ctype]
+          let payload
+          if (ctype === 'imageMessage') payload = { image: buffer, caption: media?.caption || '' }
+          else if (ctype === 'videoMessage') payload = { video: buffer, caption: media?.caption || '' }
+          else if (ctype === 'audioMessage') payload = { audio: buffer, mimetype: media?.mimetype || 'audio/ogg', ptt: !!media?.ptt }
+          else if (ctype === 'documentMessage') payload = { document: buffer, mimetype: media?.mimetype || 'application/octet-stream', fileName: media?.fileName || 'Document', caption: media?.caption || '' }
+          else if (ctype === 'stickerMessage') payload = { sticker: buffer }
+          else payload = { text: textOf(content, ctype) }
+          await job(payload, ctype)
+        } catch (e) {
+          addLog({ ...logBase, ok: false, error: `media forwarding failed: ${e?.message || e}` })
+        }
+      })
       if (suffixText) enqueue(() => job({ text: suffixText }, 'suffix'))
     }
     if (!ok) addLog({ ...logBase, ok: false, error: 'queue full, dropped (rate limit protection)' })
