@@ -290,6 +290,37 @@ export async function requestPairingCode(phone) {
   return sock.requestPairingCode(normalized)
 }
 
+export async function refreshContactsByPhones(phones) {
+  if (status !== 'open' || !sock) throw new Error('WhatsApp is not connected')
+  const numbers = [...new Set((Array.isArray(phones) ? phones : []).map(phone => String(phone).trim().replace(/[^\d]/g, '')).filter(phone => phone.length >= 8 && phone.length <= 15))].slice(0, 100)
+  if (!numbers.length) throw new Error('Provide up to 100 phone numbers')
+
+  const results = await sock.onWhatsApp(...numbers)
+  let found = 0
+  for (const result of results || []) {
+    if (!result?.exists || !result?.jid) continue
+    found++
+    const jid = result.jid
+    let name = contactNames[jid] || chatNames[jid] || jid
+    try {
+      const profile = await sock.getBusinessProfile(jid)
+      if (profile) {
+        name = profile.name || profile.category?.name || name
+        upsertBusinessProfile(jid, profile)
+        upsertChat({ jid, name, isGroup: false, phone: String(jid).split('@')[0], businessProfile: profile })
+      } else {
+        upsertChat({ jid, name, isGroup: false, phone: String(jid).split('@')[0] })
+      }
+    } catch {
+      upsertChat({ jid, name, isGroup: false, phone: String(jid).split('@')[0] })
+    }
+    contactNames[jid] = name
+    chatNames[jid] = name
+    rememberChat(jid, name, false)
+  }
+  return { checked: numbers.length, found }
+}
+
 export function listAccounts() {
   const accounts = getAccounts()
   if (!accounts.length) {

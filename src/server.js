@@ -9,7 +9,7 @@ import rateLimit from 'express-rate-limit'
 import { config } from './config.js'
 import { getRules, addRule, updateRule, deleteRule, getLogs } from './store.js'
 import { limiterStats } from './limiter.js'
-import { getStatus, getQr, listChats, logout, requestPairingCode, toJid, listAccounts, createAccount, switchAccount, getActiveAccountIdValue, modifyChat, restartSession } from './whatsapp.js'
+import { getStatus, getQr, listChats, logout, requestPairingCode, toJid, listAccounts, createAccount, switchAccount, getActiveAccountIdValue, modifyChat, restartSession, refreshContactsByPhones } from './whatsapp.js'
 
 const keyBuf = () => crypto.createHash('sha256').update(config.apiKey).digest()
 
@@ -156,6 +156,9 @@ export function createServer() {
     try { res.json(await switchAccount(req.params.id)) } catch (e) { e.status = 400; next(e) }
   })
 
+  api.post('/contacts/refresh', async (req, res, next) => {
+    try { res.json(await refreshContactsByPhones(req.body?.phones)) } catch (e) { e.status = e.status || 400; next(e) }
+  })
   api.get('/chats', async (req, res, next) => {
     try {
       const chats = await listChats(req.query.q, req.query.limit)

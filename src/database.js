@@ -34,7 +34,13 @@ export async function initDatabase() {
   const file = path.join(config.dataDir, 'database.db')
   if (fs.existsSync(file)) {
     try { db = new SQL.Database(decrypt(fs.readFileSync(file))) }
-    catch (error) { throw new Error(`Session database cannot be decrypted: ${error.message}`) }
+    catch (error) {
+      const recovery = `${file}.unreadable-${Date.now()}`
+      fs.renameSync(file, recovery)
+      fs.chmodSync(recovery, 0o600)
+      console.error(`Session database key mismatch; preserved unreadable file at ${recovery}`)
+      db = new SQL.Database()
+    }
   } else {
     db = new SQL.Database()
   }
